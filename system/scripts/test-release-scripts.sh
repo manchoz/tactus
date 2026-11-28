@@ -218,3 +218,54 @@ grep -q 'debs    : SKIP' <<<"$dry_partial" || fail "partial dry-run did not plan
 grep -q 'kernel  : SKIP' <<<"$dry_partial" || fail "partial dry-run did not plan kernel SKIP"
 grep -q -- '--allow-partial' <<<"$dry_partial" || fail "partial dry-run did not pass --allow-partial"
 echo "PASS: Test 4 (build-release-local.sh --help, --dry-run, cache reuse, and --partial)"
+
+# ---------------------------------------------------------------------------
+# Test 5: provision-sbc.sh & generalized provision-debian.sh CLI checks
+# ---------------------------------------------------------------------------
+"${SCRIPT_DIR}/provision-sbc.sh" --help >/dev/null
+sbc_armv6="$("${SCRIPT_DIR}/provision-sbc.sh" --ssh pi@pi-zero.local --target arm-unknown-linux-gnueabihf.2.36 --dry-run)"
+grep -q 'target/arm-unknown-linux-gnueabihf/release/tactusd' <<<"$sbc_armv6" || fail "provision-sbc.sh dry-run did not resolve armv6 binary path"
+grep -q 'auto (live --activate-ap' <<<"$sbc_armv6" || fail "provision-sbc.sh dry-run missing auto AP mode"
+
+sbc_arm64="$("${SCRIPT_DIR}/provision-sbc.sh" --ssh pi@pi3b.local --target aarch64-unknown-linux-gnu.2.36 --stage-only --dry-run)"
+grep -q 'target/aarch64-unknown-linux-gnu/release/tactusd' <<<"$sbc_arm64" || fail "provision-sbc.sh dry-run did not resolve arm64 binary path"
+grep -q 'stage-only (--stage-only)' <<<"$sbc_arm64" || fail "provision-sbc.sh dry-run missing stage-only mode"
+
+sbc_amd64="$("${SCRIPT_DIR}/provision-sbc.sh" --ssh user@minipc.local --target x86_64-unknown-linux-gnu.2.36 --dry-run)"
+grep -q 'target/x86_64-unknown-linux-gnu/release/tactusd' <<<"$sbc_amd64" || fail "provision-sbc.sh dry-run did not resolve amd64 binary path"
+
+sbc_rollback="$("${SCRIPT_DIR}/provision-sbc.sh" --ssh pi@pi-zero.local --rollback-ap --dry-run)"
+grep -q 'rollback (--rollback-ap)' <<<"$sbc_rollback" || fail "provision-sbc.sh dry-run missing rollback mode"
+
+deb_help="$("${SCRIPT_DIR}/provision-debian.sh" --help 2>&1 || true)"
+grep -q -- '--activate-ap-on-reboot' <<<"$deb_help" || fail "provision-debian.sh --help missing --activate-ap-on-reboot"
+grep -q -- '--sudo-user' <<<"$deb_help" || fail "provision-debian.sh --help missing --sudo-user"
+grep -q -- '--board' <<<"$deb_help" || fail "provision-debian.sh --help missing --board"
+
+# Verify NUL-terminated device-tree serial/model parsing and Avahi XML rendering
+# shellcheck source=system/scripts/provision-debian.sh
+source "${SCRIPT_DIR}/provision-debian.sh"
+dt_dir="${WORK_DIR}/device-tree"
+mkdir -p "$dt_dir"
+printf '000000009dcc08ee\0' > "${dt_dir}/serial-number"
+parsed_serial="$(read_board_serial "${WORK_DIR}/missing-soc0-serial" "${dt_dir}/serial-number")"
+[[ "$parsed_serial" == "000000009dcc08ee" ]] || fail "read_board_serial failed on NUL-terminated device-tree: got '${parsed_serial}'"
+
+printf 'Raspberry Pi 3 Model B Rev 1.2\0' > "${dt_dir}/model-3b"
+[[ "$(detect_board_id "${WORK_DIR}/missing-led" "${dt_dir}/model-3b")" == "rpi-3b" ]] || fail "detect_board_id failed for rpi-3b"
+printf 'Raspberry Pi 5 Model B Rev 1.0\0' > "${dt_dir}/model-5"
+[[ "$(detect_board_id "${WORK_DIR}/missing-led" "${dt_dir}/model-5")" == "rpi-5" ]] || fail "detect_board_id failed for rpi-5"
+printf 'Raspberry Pi Zero W Rev 1.1\0' > "${dt_dir}/model-zw"
+[[ "$(detect_board_id "${WORK_DIR}/missing-led" "${dt_dir}/model-zw")" == "rpi-zero-w" ]] || fail "detect_board_id failed for rpi-zero-w"
+
+avahi_rendered="${WORK_DIR}/tactus.service"
+render_avahi_service_xml "${SCRIPT_DIR}/../avahi/tactus.service" "0.1.0" "rpi-3b" "$parsed_serial" > "$avahi_rendered"
+python3 - "$avahi_rendered" <<'PYEOF'
+import sys, xml.etree.ElementTree as ET
+tree = ET.parse(sys.argv[1])
+txts = [el.text for el in tree.findall(".//txt-record")]
+assert "board=rpi-3b" in txts, f"missing board=rpi-3b in {txts}"
+assert "version=0.1.0" in txts, f"missing version=0.1.0 in {txts}"
+assert "serial_number=000000009dcc08ee" in txts, f"missing serial_number in {txts}"
+PYEOF
+echo "PASS: Test 5 (provision-sbc.sh --help/--dry-run and provision-debian.sh SBC flags + Avahi XML)"

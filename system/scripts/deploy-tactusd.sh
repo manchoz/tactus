@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 SSH_TARGET="tactus"
 SSH_IDENTITY=""
-ZIGBUILD_TARGET="aarch64-unknown-linux-gnu.2.36"
+ZIGBUILD_TARGET="auto"
 BINARY_PATH=""
 SKIP_BUILD=0
 VERIFY=1
@@ -27,8 +27,11 @@ Options:
   --ssh TARGET            SSH destination (default: tactus, e.g. arduino@tactus.local)
   -i, --identity FILE     SSH private key path
   --binary FILE           Prebuilt `tactusd` binary to deploy directly (implies --skip-build)
-  --skip-build            Reuse existing `target/aarch64-unknown-linux-gnu/release/tactusd`
-  --target TRIPLE         Cargo zigbuild target (default: aarch64-unknown-linux-gnu.2.36)
+  --skip-build            Reuse existing `target/<triple>/release/tactusd`
+  --target TRIPLE         Cargo zigbuild target (default: auto from remote dpkg arch,
+                          e.g. aarch64-unknown-linux-gnu.2.36,
+                          arm-unknown-linux-gnueabihf.2.36, or
+                          x86_64-unknown-linux-gnu.2.36)
   --no-verify             Skip post-restart SHA256 and RT core-isolation checks
   -h, --help              Show this help message
 EOF
@@ -95,6 +98,27 @@ if [[ -n "$SSH_IDENTITY" && ! -f "$SSH_IDENTITY" ]]; then
   die "SSH identity file not found: $SSH_IDENTITY"
 fi
 
+SSH_OPTS=(-o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+if [[ -n "$SSH_IDENTITY" ]]; then
+  SSH_OPTS+=(-i "$SSH_IDENTITY")
+fi
+
+if [[ "$ZIGBUILD_TARGET" == "auto" && -z "$BINARY_PATH" ]]; then
+  if ! REMOTE_ARCH="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" 'dpkg --print-architecture')"; then
+    die "failed to detect remote architecture over SSH (pass --target or --binary)"
+  fi
+  REMOTE_ARCH="$(printf '%s' "$REMOTE_ARCH" | tr -d '[:space:]')"
+  case "$REMOTE_ARCH" in
+    armhf) ZIGBUILD_TARGET="arm-unknown-linux-gnueabihf.2.36" ;;
+    amd64) ZIGBUILD_TARGET="x86_64-unknown-linux-gnu.2.36" ;;
+    arm64) ZIGBUILD_TARGET="aarch64-unknown-linux-gnu.2.36" ;;
+    *)
+      die "unsupported remote architecture '${REMOTE_ARCH}' (pass --target or --binary)"
+      ;;
+  esac
+  log "Auto-selected target ${ZIGBUILD_TARGET} (remote arch: ${REMOTE_ARCH})"
+fi
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   command -v cargo >/dev/null 2>&1 || die "cargo not found in PATH"
   log "Building release tactusd (${ZIGBUILD_TARGET})..."
@@ -109,11 +133,6 @@ fi
 [[ -f "$BINARY_PATH" ]] || die "tactusd binary not found: $BINARY_PATH"
 
 LOCAL_SHA="$(compute_sha256 "$BINARY_PATH")"
-
-SSH_OPTS=(-o ConnectTimeout=10)
-if [[ -n "$SSH_IDENTITY" ]]; then
-  SSH_OPTS+=(-i "$SSH_IDENTITY")
-fi
 
 REMOTE_TMP="/tmp/tactusd-deploy-$$"
 UPLOADED=0

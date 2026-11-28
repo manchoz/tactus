@@ -17,24 +17,30 @@ TARGET_HOSTNAME=""
 DEB_DIR=""
 BINARY_PATH=""
 ARDUINO_PASSWORD_FILE=""
+SUDO_TARGET_USER=""
+BOARD_ID=""
 
 usage() {
   cat <<'EOF'
 Usage: provision-debian.sh [OPTIONS]
 
-Idempotent Debian provisioning script for Tactus (Linux SBC / Arduino UNO Q).
+Idempotent Debian 12/13 provisioning script for Tactus (Arduino UNO Q, Raspberry Pi, and generic Linux SBCs).
 
 Options:
   --factory           Full factory appliance preset:
                       (--activate-ap --trim-services --volatile-journal --enable-ssh --verify --hostname tactus)
   --stage-only        Install packages and stage configs without switching wlan0 to AP mode (default)
   --activate-ap       Mark wlan0 unmanaged by NetworkManager and enable/start tactus-ap.service
+  --activate-ap-on-reboot
+                      Arm wlan0 unmanaged + enable tactus-ap/tactus-dhcp for next reboot (safe for WiFi-only SSH)
   --rollback-ap       Stop/disable tactus-ap.service and restore wlan0 to NetworkManager
   --trim-services     Switch to multi-user.target, mask PipeWire, and disable non-Tactus services
   --no-trim           Skip service trimming even when --factory is used
   --volatile-journal  Configure systemd-journald for volatile tmpfs storage
   --enable-ssh        Unmask, initialize host keys if missing, and enable/start ssh.service
-  --nopasswd-sudo     Configure passwordless sudo for user 'arduino' (validated via visudo)
+  --nopasswd-sudo     Configure passwordless sudo for --sudo-user / 'arduino' / $SUDO_USER (validated via visudo)
+  --sudo-user USER    Target user for --nopasswd-sudo (default: 'arduino' if present, else $SUDO_USER)
+  --board ID          Override Avahi board TXT record (default: auto-detected from sysfs/device-tree)
   --hostname NAME     Set system hostname (e.g. tactus) and restart avahi-daemon
   --deb-dir DIR       Directory of pre-downloaded arm64 .deb packages for offline install
   --binary PATH       Install tactusd binary to /usr/local/bin/tactusd and enable/start tactusd.service
@@ -47,9 +53,11 @@ Options:
 Environment variables:
   TACTUS_AP_PSK       Optional WPA2 passphrase (8..63 chars) to override default in tactus-ap.conf
   TACTUS_WIFI_COUNTRY Optional 2-letter ISO WiFi country code (e.g. US, DE, JP; default: IT)
+  TACTUS_BOARD        Optional board ID override for Avahi TXT record (overridden by --board)
 EOF
 }
 
+parse_cli_args() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --factory)
@@ -72,6 +80,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --activate-ap)
       MODE="activate"
+      EXPLICIT_MODE=1
+      shift
+      ;;
+    --activate-ap-on-reboot)
+      MODE="activate-on-reboot"
       EXPLICIT_MODE=1
       shift
       ;;
@@ -99,6 +112,22 @@ while [[ $# -gt 0 ]]; do
     --nopasswd-sudo)
       NOPASSWD_SUDO=1
       shift
+      ;;
+    --sudo-user)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --sudo-user requires a username" >&2
+        exit 1
+      fi
+      SUDO_TARGET_USER="$2"
+      shift 2
+      ;;
+    --board)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --board requires a non-empty value" >&2
+        exit 1
+      fi
+      BOARD_ID="$2"
+      shift 2
       ;;
     --hostname)
       if [[ $# -lt 2 || -z "$2" ]]; then
@@ -160,6 +189,7 @@ if [[ $EUID -ne 0 ]]; then
   echo "error: must run as root (use sudo)" >&2
   exit 1
 fi
+}
 
 log() {
   echo "[tactus-provision] $*"
@@ -280,6 +310,12 @@ ensure_tactus_user() {
   if ! id -u tactus >/dev/null 2>&1; then
     log "Creating system user 'tactus'..."
     useradd --system --home-dir /var/lib/tactus --create-home --shell /usr/sbin/nologin tactus
+  else
+    local tactus_uid
+    tactus_uid="$(id -u tactus)"
+    if (( tactus_uid >= 1000 )); then
+      log "WARNING: user 'tactus' already exists as a non-system account (uid=${tactus_uid}); continuing."
+    fi
   fi
   usermod -aG audio tactus
   if getent group arduino-router >/dev/null 2>&1; then
@@ -289,6 +325,73 @@ ensure_tactus_user() {
     usermod -aG gpiod tactus
   fi
   install -d -o tactus -g tactus -m 0750 /var/lib/tactus
+}
+
+read_board_serial() {
+  local soc0_path="${1:-/sys/devices/soc0/serial_number}"
+  local dt_path="${2:-/proc/device-tree/serial-number}"
+  local raw=""
+  if [[ -r "$soc0_path" ]]; then
+    raw="$(cat "$soc0_path" 2>/dev/null || true)"
+  elif [[ -r "$dt_path" ]]; then
+    raw="$(tr -d '\0' <"$dt_path" 2>/dev/null || true)"
+  fi
+  printf '%s' "$raw" | tr -cd 'A-Za-z0-9._-'
+}
+
+detect_board_id() {
+  local unoq_led_dir="${1:-/sys/class/leds/unoq:user-red1}"
+  local dt_model_path="${2:-/proc/device-tree/model}"
+  local explicit="${BOARD_ID:-${TACTUS_BOARD:-}}"
+  if [[ -n "$explicit" ]]; then
+    printf '%s' "$explicit" | tr -cd 'A-Za-z0-9._-'
+    return 0
+  fi
+  if [[ -d "$unoq_led_dir" ]]; then
+    printf 'unoq'
+    return 0
+  fi
+  if [[ -r "$dt_model_path" ]]; then
+    local model
+    model="$(tr -d '\0' <"$dt_model_path" 2>/dev/null || true)"
+    case "$model" in
+      *"UNO Q"*|*unoq*) printf 'unoq' ;;
+      *"Raspberry Pi 5"*|*"Compute Module 5"*) printf 'rpi-5' ;;
+      *"Raspberry Pi 4"*|*"Compute Module 4"*) printf 'rpi-4' ;;
+      *"Raspberry Pi Zero 2 W"*) printf 'rpi-zero2w' ;;
+      *"Raspberry Pi Zero W"*) printf 'rpi-zero-w' ;;
+      *"Raspberry Pi 3 Model B Plus"*) printf 'rpi-3b-plus' ;;
+      *"Raspberry Pi 3 Model B"*) printf 'rpi-3b' ;;
+      *"Raspberry Pi 3 Model A Plus"*) printf 'rpi-3a-plus' ;;
+      *"Raspberry Pi"*) printf 'rpi' ;;
+      *) printf 'linux-sbc' ;;
+    esac
+    return 0
+  fi
+  printf 'linux-sbc'
+}
+
+render_avahi_service_xml() {
+  local template_path="$1"
+  local tactus_version="$2"
+  local board_id="$3"
+  local board_serial="${4:-}"
+  awk -v serial="$board_serial" -v ver="$tactus_version" -v board="$board_id" '
+    /<type>_tactus\._tcp<\/type>/ { in_tactus = 1 }
+    in_tactus && /<txt-record>version=.*<\/txt-record>/ {
+      sub(/<txt-record>version=.*<\/txt-record>/, "<txt-record>version=" ver "</txt-record>")
+    }
+    in_tactus && /<txt-record>board=.*<\/txt-record>/ {
+      sub(/<txt-record>board=.*<\/txt-record>/, "<txt-record>board=" board "</txt-record>")
+    }
+    in_tactus && /<\/service>/ {
+      if (serial != "") {
+        print "    <txt-record>serial_number=" serial "</txt-record>"
+      }
+      in_tactus = 0
+    }
+    { print }
+  ' "$template_path"
 }
 
 resolve_tactus_version() {
@@ -420,25 +523,12 @@ install_system_files() {
 
   install -m 0644 "${SYSTEM_DIR}/dnsmasq/tactus-ap.conf" /etc/dnsmasq.d/tactus-ap.conf
 
-  local tmp_avahi board_serial="" tactus_version=""
+  local tmp_avahi board_serial="" tactus_version="" board_id=""
   tmp_avahi="$(mktemp)"
   tactus_version="$(resolve_tactus_version)"
-  if [[ -r /sys/devices/soc0/serial_number ]]; then
-    board_serial="$(tr -cd 'A-Za-z0-9._-' </sys/devices/soc0/serial_number)"
-  fi
-  awk -v serial="$board_serial" -v ver="$tactus_version" '
-    /<type>_tactus\._tcp<\/type>/ { in_tactus = 1 }
-    in_tactus && /<txt-record>version=.*<\/txt-record>/ {
-      sub(/<txt-record>version=.*<\/txt-record>/, "<txt-record>version=" ver "</txt-record>")
-    }
-    in_tactus && /<\/service>/ {
-      if (serial != "") {
-        print "    <txt-record>serial_number=" serial "</txt-record>"
-      }
-      in_tactus = 0
-    }
-    { print }
-  ' "${SYSTEM_DIR}/avahi/tactus.service" >"$tmp_avahi"
+  board_serial="$(read_board_serial)"
+  board_id="$(detect_board_id)"
+  render_avahi_service_xml "${SYSTEM_DIR}/avahi/tactus.service" "$tactus_version" "$board_id" "$board_serial" >"$tmp_avahi"
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$tmp_avahi"
   fi
@@ -515,12 +605,28 @@ enable_ssh() {
 }
 
 configure_nopasswd_sudo() {
-  log "Configuring passwordless sudo for 'arduino'..."
+  local target_user="${SUDO_TARGET_USER:-}"
+  if [[ -z "$target_user" ]]; then
+    if id -u arduino >/dev/null 2>&1; then
+      target_user="arduino"
+    elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      target_user="${SUDO_USER}"
+    else
+      echo "error: --nopasswd-sudo requires --sudo-user <USER> when 'arduino' user is not present" >&2
+      exit 1
+    fi
+  fi
+  if [[ ! "$target_user" =~ ^[a-z_][a-z0-9_-]*$ ]] || ! id -u "$target_user" >/dev/null 2>&1; then
+    echo "error: invalid or nonexistent --sudo-user '${target_user}'" >&2
+    exit 1
+  fi
+
+  log "Configuring passwordless sudo for '${target_user}'..."
   local tmp_sudoers
   tmp_sudoers="$(mktemp)"
-  printf 'arduino ALL=(ALL:ALL) NOPASSWD: ALL\n' >"$tmp_sudoers"
+  printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$target_user" >"$tmp_sudoers"
   visudo -cf "$tmp_sudoers"
-  install -m 0440 "$tmp_sudoers" /etc/sudoers.d/99-arduino-nopasswd
+  install -m 0440 "$tmp_sudoers" "/etc/sudoers.d/99-${target_user}-nopasswd"
   rm -f "$tmp_sudoers"
 }
 
@@ -597,7 +703,6 @@ trim_services() {
     debos-grow-rootfs.service
     networking.service
     NetworkManager-wait-online.service
-    wpa_supplicant.service
     wtmpdb-update-boot.service
     cron.service
     key_events.service
@@ -634,16 +739,19 @@ trim_services() {
     wireplumber.service filter-chain.service 2>/dev/null || true
 
   # Stop any currently running user PipeWire instances immediately.
-  if id -u arduino >/dev/null 2>&1; then
-    local arduino_uid
-    arduino_uid="$(id -u arduino)"
-    if [[ -d "/run/user/${arduino_uid}" ]]; then
-      systemctl --machine=arduino@.host --user stop \
-        pipewire.socket pipewire.service \
-        pipewire-pulse.socket pipewire-pulse.service \
-        wireplumber.service filter-chain.service 2>/dev/null || true
+  local pw_user
+  for pw_user in arduino "${SUDO_USER:-}"; do
+    if [[ -n "$pw_user" && "$pw_user" != "root" ]] && id -u "$pw_user" >/dev/null 2>&1; then
+      local pw_uid
+      pw_uid="$(id -u "$pw_user")"
+      if [[ -d "/run/user/${pw_uid}" ]]; then
+        systemctl --machine="${pw_user}@.host" --user stop \
+          pipewire.socket pipewire.service \
+          pipewire-pulse.socket pipewire-pulse.service \
+          wireplumber.service filter-chain.service 2>/dev/null || true
+      fi
     fi
-  fi
+  done
   pkill -x 'pipewire|pipewire-pulse|wireplumber|filter-chain' 2>/dev/null || true
 
   if [[ -f /etc/avahi/services/arduino.service ]]; then
@@ -692,6 +800,11 @@ activate_ap() {
     rfkill unblock wifi || true
   fi
 
+  if [[ "$TRIM_SERVICES" -eq 1 ]] &&
+     systemctl list-unit-files wpa_supplicant.service --no-legend 2>/dev/null | grep -q wpa_supplicant.service; then
+    systemctl disable --now wpa_supplicant.service 2>/dev/null || true
+  fi
+
   log "Enabling and starting tactus-ap.service and tactus-dhcp.service..."
   systemctl reenable tactus-ap.service tactus-dhcp.service
   systemctl restart tactus-ap.service
@@ -710,6 +823,23 @@ activate_ap() {
   fi
 }
 
+stage_ap_for_reboot() {
+  log "Arming wlan0 AP mode for next reboot (keeping current WiFi session alive)..."
+  install -d -m 0755 /etc/NetworkManager/conf.d
+  install -m 0644 "${SYSTEM_DIR}/NetworkManager/99-tactus-unmanaged.conf" /etc/NetworkManager/conf.d/99-tactus-unmanaged.conf
+
+  if command -v rfkill >/dev/null 2>&1; then
+    rfkill unblock wifi || true
+  fi
+
+  systemctl reenable tactus-ap.service tactus-dhcp.service
+  if [[ "$TRIM_SERVICES" -eq 1 ]] &&
+     systemctl list-unit-files wpa_supplicant.service --no-legend 2>/dev/null | grep -q wpa_supplicant.service; then
+    systemctl disable wpa_supplicant.service 2>/dev/null || true
+  fi
+  log "AP mode armed for next reboot."
+}
+
 install_binary() {
   if [[ ! -f "$BINARY_PATH" ]]; then
     echo "error: --binary '${BINARY_PATH}' does not exist" >&2
@@ -717,7 +847,7 @@ install_binary() {
   fi
   log "Installing tactusd binary to /usr/local/bin/tactusd..."
   install -m 0755 "$BINARY_PATH" /usr/local/bin/tactusd
-  systemctl enable --now tactusd.service
+  systemctl enable tactusd.service
   systemctl restart tactusd.service
 }
 
@@ -742,6 +872,9 @@ verify_board() {
   fi
   if [[ "$ENABLE_SSH" -eq 1 ]]; then
     core_services+=(ssh.service)
+  fi
+  if [[ -n "$BINARY_PATH" ]]; then
+    core_services+=(tactusd.service)
   fi
   if [[ "$MODE" == "activate" ]]; then
     core_services+=(tactus-ap.service tactus-dhcp.service)
@@ -777,6 +910,22 @@ verify_board() {
       echo "  [FAIL] wlan0 missing 10.42.0.1/24" >&2
       failures=$((failures + 1))
     fi
+  elif [[ "$MODE" == "activate-on-reboot" ]]; then
+    if [[ -f /etc/NetworkManager/conf.d/99-tactus-unmanaged.conf ]]; then
+      echo "  [PASS] 99-tactus-unmanaged.conf staged for reboot"
+    else
+      echo "  [FAIL] /etc/NetworkManager/conf.d/99-tactus-unmanaged.conf missing" >&2
+      failures=$((failures + 1))
+    fi
+
+    for svc in tactus-ap.service tactus-dhcp.service; do
+      if systemctl is-enabled --quiet "$svc"; then
+        echo "  [PASS] $svc enabled for reboot"
+      else
+        echo "  [FAIL] $svc is not enabled" >&2
+        failures=$((failures + 1))
+      fi
+    done
   fi
 
   local avahi_svc="/etc/avahi/services/tactus.service"
@@ -791,12 +940,11 @@ verify_board() {
     avahi_xml_ok=0
   fi
 
-  if [[ "$avahi_xml_ok" -eq 1 && -r /sys/devices/soc0/serial_number ]]; then
-    local expected_serial
-    expected_serial="$(tr -cd 'A-Za-z0-9._-' </sys/devices/soc0/serial_number)"
-    if [[ -n "$expected_serial" ]] && ! grep -Fq "<txt-record>serial_number=${expected_serial}</txt-record>" "$avahi_svc"; then
-      avahi_xml_ok=0
-    fi
+  local expected_serial
+  expected_serial="$(read_board_serial)"
+  if [[ "$avahi_xml_ok" -eq 1 && -n "$expected_serial" ]] &&
+     ! grep -Fq "<txt-record>serial_number=${expected_serial}</txt-record>" "$avahi_svc"; then
+    avahi_xml_ok=0
   fi
 
   if [[ "$avahi_xml_ok" -eq 1 ]]; then
@@ -892,6 +1040,9 @@ verify_board() {
   fi
 }
 
+main() {
+parse_cli_args "$@"
+
 if [[ "$MODE" == "rollback" ]]; then
   rollback_ap
   exit 0
@@ -923,14 +1074,20 @@ if [[ -n "$TARGET_HOSTNAME" ]]; then
   configure_hostname "$TARGET_HOSTNAME"
 fi
 
-if [[ "$MODE" == "activate" ]]; then
-  activate_ap
-else
-  log "Staged system files (AP activation skipped; run with --activate-ap when ready)."
+if [[ "$MODE" == "activate-on-reboot" ]]; then
+  rm -f /etc/NetworkManager/conf.d/99-tactus-unmanaged.conf
 fi
 
 if [[ -n "$BINARY_PATH" ]]; then
   install_binary
+fi
+
+if [[ "$MODE" == "activate" ]]; then
+  activate_ap
+elif [[ "$MODE" == "activate-on-reboot" ]]; then
+  stage_ap_for_reboot
+else
+  log "Staged system files (AP activation skipped; run with --activate-ap when ready)."
 fi
 
 if [[ "$RUN_VERIFY" -eq 1 ]]; then
@@ -938,3 +1095,8 @@ if [[ "$RUN_VERIFY" -eq 1 ]]; then
 fi
 
 log "Provisioning finished cleanly."
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

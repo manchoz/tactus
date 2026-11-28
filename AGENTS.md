@@ -1,7 +1,7 @@
 # AGENTS.md — tac•tus
 
 ## Project Identity & Stack
-- **Appliance:** `tactusd` (`tactus.local`) — standalone Linux SBC USB/BLE-MIDI ↔ Ableton Link bridge over a dedicated WiFi AP (PoC: Arduino UNO Q, stock Debian 13 `trixie`; future Yocto `meta-tactus`).
+- **Appliance:** `tactusd` (`tactus.local`) — standalone Linux SBC USB/BLE-MIDI ↔ Ableton Link bridge over a dedicated WiFi AP (primary reference: Arduino UNO Q on Debian 13 `trixie`; verified on Raspberry Pi 3 Model B `arm64`; compatible with Raspberry Pi Zero W / Zero 2 W / 3B+ / 4 / 5 and generic Debian 12/13 `arm64`/`armhf`/`amd64` SBCs; future Yocto `meta-tactus`).
 - **Stack:** Rust 2021 workspace + C++17 `abl_link` FFI (`vendor/ableton-link`), `tokio` async control plane (`axum`, `arduino-router`), lock-free `rtrb` SPSC rings to a userspace RT thread.
 - **Paths:** Config `/var/lib/tactus/config.toml` (`--config` / `TACTUS_CONFIG`), volatile runtime `/run/tactus/` (`tmpfs`).
 
@@ -11,9 +11,11 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo zigbuild --workspace --release --target aarch64-unknown-linux-gnu.2.36
+cargo zigbuild --workspace --release --target arm-unknown-linux-gnueabihf.2.36
 # When editing Web UI or system scripts:
 node --check crates/tactusd/web/app.js
-bash -n system/scripts/*.sh && shellcheck system/scripts/*.sh system/kernel/*.sh
+bash -n system/scripts/*.sh system/release/install.sh system/kernel/*.sh && shellcheck system/scripts/*.sh system/release/install.sh system/kernel/*.sh
+./system/scripts/test-release-scripts.sh
 ```
 *(Zero warnings required; `cargo zigbuild` is mandatory for Linux-gated changes because macOS `clippy` skips `#[cfg(target_os = "linux")]`.)*
 
@@ -42,5 +44,5 @@ bash -n system/scripts/*.sh && shellcheck system/scripts/*.sh system/kernel/*.sh
 - Use `/rt-midi-engine` (`.agents/skills/rt-midi-engine/SKILL.md`) when editing RT sync, ALSA RawMIDI, clock bridging, `rtrb`, or Tokio `AsyncFd`.
 - Use `/ap-networking-systemd` (`.agents/skills/ap-networking-systemd/SKILL.md`) when editing WiFi AP, `systemd`, `hostapd`, `dnsmasq`, `avahi`, `NetworkManager`, or `status_led.rs`.
 - Use `/web-ui-pwa` (`.agents/skills/web-ui-pwa/SKILL.md`) when editing `crates/tactusd/web/`, `crates/tactusd/src/web.rs`, or brand/screenshot assets in `docs/images/`.
-- Use `/unoq-ops` (`.agents/skills/unoq-ops/SKILL.md`) for UNO Q SSH/ADB, factory provisioning, deploying `tactusd`, or flashing `mcu/tactus-zephyr`.
+- Use `/unoq-ops` (`.agents/skills/unoq-ops/SKILL.md`) for UNO Q & Raspberry Pi / Debian SBC SSH/ADB ops, provisioning, deploying `tactusd`, or flashing `mcu/tactus-zephyr`.
 - Use `/crate-release` (`.agents/skills/crate-release/SKILL.md`) when releasing crates to crates.io.

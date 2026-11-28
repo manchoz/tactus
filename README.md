@@ -61,6 +61,28 @@ Open **`http://tactus.local`** (or **`http://10.42.0.1`**) in your browser.
 
 - **iOS Home Screen App:** In Safari, tap **Share → Add to Home Screen** to launch tac•tus as a fullscreen app with automatic reconnect when you wake your phone.
 
+### Raspberry Pi & Debian Linux SBCs
+
+Beyond the Arduino UNO Q turnkey bundle, tac•tus runs on **Raspberry Pi** boards and generic **Debian 12/13 Linux SBCs** (`arm64`, `armhf`, `amd64`) with `NetworkManager`, `systemd`, and class-compliant USB-MIDI:
+
+| Board / Platform | Arch | WiFi AP Band | Status & Notes |
+|---|---|---|---|
+| **Arduino UNO Q** | `arm64` | 5 GHz ch `36` (custom kernel) / 2.4 GHz stock | **Hardware-verified** — turnkey offline bundle, RGB `LED1`, STM32 matrix |
+| **Raspberry Pi 3 Model B** | `arm64` / `armhf` | 2.4 GHz ch `11` | **Hardware-verified** (`arm64` Debian 13 `trixie`) |
+| **Raspberry Pi 3B+ / 3A+ / 4 / 5** | `arm64` / `armhf` | **5 GHz ch `36`** (stock RPi OS) | **Compatible** — auto-selects 5 GHz AP when country code is set |
+| **Raspberry Pi Zero 2 W / Zero W** | `arm64` (2 W) / `armhf` | 2.4 GHz ch `11` | **Compatible** — micro-USB OTG adapter for MIDI; reboots into AP mode |
+| **Generic Debian 12/13 SBCs** | `arm64` / `armhf` / `amd64` | 5 GHz / 2.4 GHz (or LAN-only) | **Compatible** — Ethernet-only boards auto-stage in LAN mode |
+
+1. Flash **Raspberry Pi OS Lite** (or Debian 12/13) with SSH enabled, using a normal admin username such as **`pi`** (do **not** name the login user `tactus`, which is reserved for the system daemon).
+2. Provision from your development machine (`cargo-zigbuild` required):
+
+```bash
+# Auto-detects remote architecture (arm64, armhf, amd64) and configures Tactus AP (or LAN-only if no wlan0):
+./system/scripts/provision-sbc.sh --ssh pi@<board-hostname>.local --hostname tactus-pi-3b --nopasswd-sudo
+```
+
+On WiFi-only boards (such as Pi Zero W / Zero 2 W / 3A+), the script stages everything, installs `tactusd`, and prompts for a clean reboot to switch `wlan0` into `Tactus` AP mode. Pass `--stage-only` to keep the board on your existing WiFi/LAN instead. Once joined to the `Tactus` WiFi, open `http://<hostname>.local` (or `http://10.42.0.1` immediately). See [DEVELOPMENT.md](DEVELOPMENT.md) for details.
+
 ---
 
 ## Using the Web Interface
@@ -185,4 +207,4 @@ tac•tus links against official [`Ableton/link`](vendor/ableton-link/LICENSE.md
 
 **tac•tus** is an independent open-source project and is not affiliated, associated, authorized, endorsed by, or in any way officially connected with **Ableton AG** (<https://www.ableton.com>) or any of its subsidiaries or affiliates.
 
-**Ableton®** and **Link™** (*Ableton Link*) are trademarks of Ableton AG. All other product names, logos, and brands mentioned in this repository—including **Arduino®**, **MIDI®**, **Apple®**, **iPad®**, **iPhone®**, **iOS**, **macOS®**, **Safari®**, **Bonjour®**, **Android™**, and **CME WIDI**—are the property of their respective owners and are used solely to identify technical compatibility.
+**Ableton®** and **Link™** (*Ableton Link*) are trademarks of Ableton AG. All other product names, logos, and brands mentioned in this repository—including **Arduino®**, **Raspberry Pi®**, **MIDI®**, **Apple®**, **iPad®**, **iPhone®**, **iOS**, **macOS®**, **Safari®**, **Bonjour®**, **Android™**, and **CME WIDI**—are the property of their respective owners and are used solely to identify technical compatibility.

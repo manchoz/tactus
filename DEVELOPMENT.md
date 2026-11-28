@@ -90,13 +90,17 @@ Run `tactusd` locally on the host (uses defaults if `/var/lib/tactus/config.toml
 cargo run -p tactusd
 ```
 
-### 4. Cross-Compiling for ARM64 Linux SBCs (`aarch64-unknown-linux-gnu`)
+### 4. Cross-Compiling for Linux SBCs (`arm64`, `armhf`, `amd64`)
 
-Install the Rust target once:
+Install the Rust target(s) you need once:
 
 ```bash
-rustup target add aarch64-unknown-linux-gnu
+rustup target add aarch64-unknown-linux-gnu      # UNO Q, Pi 3/4/5/Zero 2 W (64-bit), ARM64 SBCs
+rustup target add arm-unknown-linux-gnueabihf    # Pi Zero W (ARMv6), 32-bit ARMhf SBCs
+rustup target add x86_64-unknown-linux-gnu       # Generic Debian amd64 mini-PCs
 ```
+
+*(Both `aarch64-unknown-linux-gnu` and `arm-unknown-linux-gnueabihf.2.36` are built in CI via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).)*
 
 #### Option A: macOS (or Linux) via `cargo-zigbuild`
 
@@ -108,10 +112,17 @@ brew install zig
 cargo install cargo-zigbuild
 ```
 
-Build the workspace for `aarch64-unknown-linux-gnu` (pinning glibc baseline as needed for the target Debian image, e.g. `2.36`):
+Build the workspace for your target Linux SBC, pinning glibc baseline as needed for the target Debian image (e.g. `2.36` for Debian 12/13):
 
 ```bash
+# ARM64 (UNO Q / 64-bit Raspberry Pi 3, 4, 5, Zero 2 W / ARM64 SBCs)
 cargo zigbuild --workspace --target aarch64-unknown-linux-gnu.2.36
+
+# ARMv6 32-bit hard-float (Raspberry Pi Zero W / 32-bit RPi OS / ARMhf SBCs)
+cargo zigbuild --workspace --target arm-unknown-linux-gnueabihf.2.36
+
+# x86_64 (Debian amd64 mini-PCs)
+cargo zigbuild --workspace --target x86_64-unknown-linux-gnu.2.36
 ```
 
 Verify the resulting ELF binary:
@@ -190,6 +201,35 @@ Run `./system/scripts/build-release-local.sh --help` for `--reuse-tactusd`, `--r
 ### Linux `LED1` Sysfs & Fault Unit
 
 `tactusd` drives the onboard RGB `LED1` (`/sys/class/leds/unoq:user-{red,green,blue}1`) for boot, AP/client connectivity, and sync status, yielding to a fast red blink if any systemd unit triggers `tactus-led-fault@.service`.
+
+---
+
+## Provisioning Raspberry Pi & Generic Debian SBCs
+
+Flash **Raspberry Pi OS Lite** or **Debian 12/13** (`arm64`, `armhf`, or `amd64`) with SSH enabled and a normal admin user such as **`pi`** (do **not** use `tactus`, which `provision-debian.sh` reserves for the `nologin` daemon account), then run [`system/scripts/provision-sbc.sh`](system/scripts/provision-sbc.sh) from your host:
+
+```bash
+# Auto-detects remote arch (arm64 -> aarch64, armhf -> ARMv6, amd64 -> x86_64), cross-compiles tactusd,
+# installs hostapd/dnsmasq/iw/avahi-daemon via apt, and configures Tactus AP (or LAN-only if no wlan0):
+./system/scripts/provision-sbc.sh --ssh pi@tactus-pi-3b.local --hostname tactus-pi-3b --nopasswd-sudo
+
+# Keep the board on your existing WiFi/Ethernet LAN (skip AP cutover):
+./system/scripts/provision-sbc.sh --ssh pi@tactus-pi-3b.local --stage-only --nopasswd-sudo
+
+# Restore wlan0 to NetworkManager client mode:
+./system/scripts/provision-sbc.sh --ssh pi@10.42.0.1 --rollback-ap
+```
+
+- **Ethernet vs. WiFi-only vs. No-`wlan0` Cutover:**
+  - When `wlan0` and a wired Ethernet uplink are active (e.g., Pi 3B / 4 / 5 on Ethernet), `provision-sbc.sh` automatically switches SSH to the wired IP if `.local` resolved to `wlan0`, activates `tactus-ap.service` immediately, and runs live verification.
+  - On WiFi-only boards (e.g., Pi Zero W, Pi Zero 2 W, Pi 3A+), it installs `tactusd` first, arms `tactus-ap.service` + `99-tactus-unmanaged.conf` via `--activate-ap-on-reboot`, and prompts for a clean reboot.
+  - On Ethernet-only SBCs with no `wlan0` interface, it automatically falls back to `--stage-only` (LAN-only mode).
+- **5 GHz vs. 2.4 GHz AP & Raspberry Pi 5 Compatibility:** Dual-band `CYW43455` boards (Pi 3B+, 3A+, 4, 5) select 5 GHz channel `36` automatically once the country code is applied; 2.4 GHz-only boards (Pi Zero W, Zero 2 W, 3B) skip 5 GHz polling and use 2.4 GHz channel `11`. On Raspberry Pi, Broadcom `brcmfmac` logs a benign `nl80211: multicast to unicast not supported on interface wlan0` notice (`http://10.42.0.1` is always reachable immediately). Cross-compiled `aarch64` binaries use `64 KB` ELF segment alignment (`p_align = 0x10000`), which runs natively on Raspberry Pi 5's default `16 KB` page-size kernel.
+- **Fast Binary Redeploys:** After code changes, [`system/scripts/deploy-tactusd.sh`](system/scripts/deploy-tactusd.sh) auto-detects the remote Debian architecture (`arm64`, `armhf`, or `amd64`) and updates `/usr/local/bin/tactusd`:
+
+```bash
+./system/scripts/deploy-tactusd.sh --ssh pi@tactus.local
+```
 
 ---
 

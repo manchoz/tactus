@@ -37,7 +37,7 @@ tactus/
     ├── openocd/
     │   ├── unoq-gpiod.cfg            # linuxgpiod SWD config for UNO Q STM32U585
     │   └── unoq-flash-sketch.cfg     # Idempotent OpenOCD verify/write at 0x08100000
-    ├── scripts/                      # Provisioning, deploy, MCU flash, kernel build, and CI check-invariants.sh
+    ├── scripts/                      # Provisioning (UNO Q & generic Debian SBCs via provision-sbc.sh), deploy, MCU flash, kernel build, and CI check-invariants.sh
     ├── tmpfiles/                     # Boot LED1 trigger & THP configuration
     └── systemd/
         ├── tactus-ap.service         # Sets IP on wlan0, selects 5 GHz/2.4 GHz hostapd, Upholds=tactus-dhcp.service
@@ -48,8 +48,8 @@ tactus/
 
 ## 2. Threading & Concurrency Model (`tactusd`)
 1. **CPU Isolation & RT Thread (`rt-sync`, `std::thread`):**
-   - `main()` calls `pin_non_rt_threads(RT_PREFERRED_CORE)` at startup before spawning `rt-sync` or `tokio`, confining `main`, `tokio` worker/blocking threads, and `abl_link`'s Asio thread to Cores `0–2`.
-   - `rt-sync` then pins itself to dedicated Core `3` with `SCHED_FIFO` priority `75` + `mlockall(MCL_CURRENT | MCL_FUTURE)`.
+   - `main()` computes `online_cpu_count()` and `recommended_async_workers()` (`1..=3` `tokio` workers) and calls `pin_non_rt_threads(RT_PREFERRED_CORE)` at startup before spawning `rt-sync` or `tokio`, confining `main`, `tokio` worker/blocking threads, and `abl_link`'s Asio thread to non-RT cores (Cores `0–2` on 4-core boards; no-op on 1-core boards).
+   - `rt-sync` then pins itself to dedicated Core `3` (clamped to `online - 1` on smaller CPUs) with `SCHED_FIFO` priority `75` + `mlockall(MCL_CURRENT | MCL_FUTURE)`.
    - Owns active ALSA RawMIDI file descriptors (handed off from async), `abl_link` session handle, `ClockBridge` (`CLOCK_MONOTONIC_RAW` <-> `CLOCK_MONOTONIC`), and `SyncEngine` from `tactus-sync-core`.
    - Polls incoming `Copy` `RtMessage` items (`RtCommand` + `AttachMidi`/`Shutdown`) from `rtrb::Consumer<RtMessage>` (non-blocking) and returns replaced/detached FDs over a `256`-slot `rtrb::Producer<FdReturn>` backed by a stack-resident `pending_fd_return` retry slot so `RawFd`s never drop.
    - Pushes `TelemetrySnapshot` items to `rtrb::Producer<TelemetrySnapshot>` with sticky `prev_snap` tracking (only advancing `prev_snap` when `push()` succeeds so dropped/full retries preserve discrete edge notifications) and signals `rt_notify_tx` (`eventfd` -> `AsyncFd` on Linux) on `FdReturn` pushes, discrete state transitions, every integer beat boundary (`beat_index`), and the `10 Hz` (`100 ms`) heartbeat (never on 24 PPQN ticks).
@@ -99,6 +99,6 @@ Both WebSocket (JSON) and `arduino-router` (MessagePack-RPC) share the exact sam
 
 ## 5. System & Network Boot Sequence
 1. `NetworkManager` starts and ignores `wlan0` / `p2p-dev-wlan0` (`99-tactus-unmanaged.conf`), while managing USB-Ethernet for SSH/dev.
-2. `tactus-ap.service` (`BindsTo=sys-subsystem-net-devices-wlan0.device`, `After=NetworkManager.service systemd-rfkill.service`) brings up `wlan0`, assigns `10.42.0.1/24` via `ip addr replace`, sets regdomain (`iw reg set IT`), selects 5 GHz `tactus-ap.conf` or falls back to 2.4 GHz `tactus-ap-2g.conf` if ch `36` reports `no IR`, supervises `hostapd`, and upholds `tactus-dhcp.service` (`Upholds=tactus-dhcp.service`). `tactus-dhcp.service` (`BindsTo=tactus-ap.service`) supervises foreground `dnsmasq` (DHCP no-GW/no-DNS).
-3. `avahi-daemon` (`use-ipv6=no` in `/etc/avahi/avahi-daemon.conf`) publishes `tactus.local` over IPv4 alongside `_tactus._tcp` and `_http._tcp`.
+2. `tactus-ap.service` (`BindsTo=sys-subsystem-net-devices-wlan0.device`, `After=NetworkManager.service systemd-rfkill.service`) brings up `wlan0`, assigns `10.42.0.1/24` via `ip addr replace`, sets regdomain (`iw reg set IT`), selects 5 GHz `tactus-ap.conf` or falls back immediately to 2.4 GHz `tactus-ap-2g.conf` if the radio lacks 5 GHz or ch `36` reports `no IR`, supervises `hostapd`, and upholds `tactus-dhcp.service` (`Upholds=tactus-dhcp.service`). `tactus-dhcp.service` (`BindsTo=tactus-ap.service`) supervises foreground `dnsmasq` (DHCP no-GW/no-DNS).
+3. `avahi-daemon` (`use-ipv6=no` in `/etc/avahi/avahi-daemon.conf`) publishes `tactus.local` (or configured hostname) over IPv4 alongside `_tactus._tcp` (`board=` and `serial_number=` from sysfs/device-tree) and `_http._tcp`.
 4. `tactusd.service` starts immediately (`After=network.target arduino-router.service`, `Wants=arduino-router.service tactus-ap.service` — intentionally decoupled from `tactus-ap.service` with no `After=`) with `CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_BIND_SERVICE` and `ReadWritePaths=/var/lib/tactus /run/tactus -/run/arduino-router.sock -/sys/class/leds/unoq:user-{red,green,blue}1`.

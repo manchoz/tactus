@@ -3,8 +3,9 @@ name: unoq-ops
 description: >-
   Operational runbook for connecting to, factory-provisioning (USB-C ADB or Ethernet SSH),
   verifying Bonjour/Zeroconf discovery, trimming background services, deploying tactusd,
-  and flashing the STM32U585 MCU sketch/bootloader to the Arduino UNO Q hardware.
-  Use when interacting with the physical UNO Q board, troubleshooting SSH/ADB/WiFi AP,
+  and flashing the STM32U585 MCU sketch/bootloader on Arduino UNO Q, plus SSH provisioning
+  and deployment on Raspberry Pi and generic Debian Linux SBCs.
+  Use when interacting with physical UNO Q / Raspberry Pi / Debian SBC hardware, troubleshooting SSH/ADB/WiFi AP,
   trimming Debian services, cross-compiling/deploying binaries, or flashing mcu/tactus-zephyr.
 ---
 
@@ -57,7 +58,7 @@ Use `system/scripts/provision-factory-unoq.sh` (idempotent):
   ```bash
   ./system/scripts/deploy-tactusd.sh --ssh tactus
   ```
-  (Builds `aarch64-unknown-linux-gnu.2.36` release, installs `/usr/local/bin/tactusd`, restarts `tactusd.service`, and verifies SHA256 + `rt-sync` Core `3` isolation; pass `--skip-build` or `--binary <path>` to reuse an existing binary.)
+  (Defaults to `--target auto` probing remote `dpkg --print-architecture`: `arm64` → `aarch64-unknown-linux-gnu.2.36`, `armhf` → `arm-unknown-linux-gnueabihf.2.36`, `amd64` → `x86_64-unknown-linux-gnu.2.36`, failing fast if SSH probe fails instead of guessing `arm64`; installs `/usr/local/bin/tactusd`, restarts `tactusd.service`, and verifies SHA256 + `rt-sync` Core `3` isolation. Pass `--target <triple>`, `--skip-build`, or `--binary <path>` to override.)
 - **Full `system/` + binary deploy** (when `systemd`, `hostapd`, `dnsmasq`, or `avahi` files changed):
   ```bash
   cargo zigbuild --workspace --release --target aarch64-unknown-linux-gnu.2.36
@@ -117,3 +118,17 @@ Stock WCN3990 reports `NO-IR` on all 5 GHz channels. `system/kernel/tactus-5ghz.
 - **Onboard LEDs:**
   - **Linux `LED1`:** `/sys/class/leds/unoq:user-{red,green,blue}1` (`trigger`/`brightness`); early-boot blue blink via `/etc/tmpfiles.d/99-tactus-led1-boot.conf`, runtime status via `tactusd` (`ReadWritePaths=-/sys/class/leds/unoq:user-*1`), fast-blink red alarms via `tactus-led-fault@.service`.
   - **MCU `LED3`:** `LED3_R/G/B` on STM32U585 `TIM5` PWM (`PWM_POLARITY_INVERTED` in UNO Q devicetree, so `analogWrite(LED3_*, 0..255)` is active-high: `0` = off, `255` = full bright — do not manually invert).
+
+## 8. Raspberry Pi & Generic Debian SBC Operations Quick Reference
+- **Provisioning (`system/scripts/provision-sbc.sh`):**
+  ```bash
+  ./system/scripts/provision-sbc.sh --ssh pi@tactus-pi-3b.local --hostname tactus-pi-3b --nopasswd-sudo
+  ```
+  - Always use a normal admin login user such as **`pi`**; never create a `tactus` login user (`provision-debian.sh` reserves `tactus` for the `nologin` daemon account).
+  - Automatically detects remote `dpkg --print-architecture` (`arm64` / `armhf` / `amd64`), `REMOTE_USER` (`id -un`), and `/sys/class/net/wlan0` presence (auto-falling back to `--stage-only` on Ethernet-only SBCs without `wlan0`).
+  - **SSH / shell script guardrails:** When `.local` resolves to `wlan0` while Ethernet is up, pin `-o HostName=${WIRED_IP}` instead of overwriting `SSH_TARGET` (preserves `~/.ssh/config` `Host` aliases); stream secrets (`TACTUS_AP_PSK`, `TACTUS_WIFI_COUNTRY`) via stdin into a `umask 077` `.env` file rather than inline in `sudo bash -c` (avoids `/proc/<pid>/cmdline` leaks); detect macOS `bsdtar` via `tar --version | grep -qi bsdtar` to pass `--no-xattrs --no-mac-metadata`, and stream single binaries via `cat > dest` (not `tar | mv`). Keep `provision-debian.sh` guarded by `main()` + `BASH_SOURCE` so `test-release-scripts.sh` can source and unit-test device-tree `\0`-stripping and Avahi XML rendering.
+- **Hardware Notes & Verified Pi 3 Model B Baseline:**
+  - **Pi 3B Verified:** Debian 13 (`trixie`), `6.18.50+rpt-rpi-v8`, `aarch64` (4 cores), `tactusd` `rt-sync` on Core `3` (`SCHED_FIFO` 75, `mlockall=locked`), `tactus-async` on Cores `0–2`.
+  - **Pi 3B+ / 3A+ / 4 / 5 (`CYW43455`):** Dual-band radio supports 5 GHz ch `36` (`tactus-ap.conf`) on stock RPi OS once regdomain is set; `aarch64` ELF `PT_LOAD` alignment is `0x10000` (64 KB), so RPi 5's `16 KB` page-size kernel loads it natively.
+  - **Broadcom `brcmfmac` AP:** 2.4 GHz ch `11` (`tactus-ap-2g.conf`) logs `nl80211: multicast to unicast not supported on interface wlan0` (benign; mDNS uses DTIM multicast; `http://10.42.0.1` is immediate and `.local` works once client mDNS cache refreshes).
+  - **Board Identity & LEDs:** Avahi reads `serial_number` from `/proc/device-tree/serial-number` and sets `board=` (`rpi-5`, `rpi-4`, `rpi-3b`, `rpi-zero2w`, `rpi-zero-w`, `linux-sbc`, etc.); onboard `ACT` LED is left untouched (`status_led.rs` and `tactus-led-fault@.service` cleanly no-op).

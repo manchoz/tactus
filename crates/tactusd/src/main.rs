@@ -154,6 +154,9 @@ fn main() -> ExitCode {
         config.sync.midi_offset_ms
     );
 
+    let online_cpus = rt_os::online_cpu_count();
+    let async_workers = rt_os::recommended_async_workers(online_cpus);
+
     // INVARIANT: Pin non-RT threads off `RT_PREFERRED_CORE` *before* `spawn_rt_thread()` creates
     // `AblLinkDriver` (which spawns Link's background Asio thread) and *before* building the
     // `tokio` runtime, so all non-RT child threads inherit the excluded CPU affinity mask.
@@ -209,7 +212,7 @@ fn main() -> ExitCode {
     log_hardening_report(hardening);
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
+        .worker_threads(async_workers)
         .thread_name("tactus-async")
         .enable_all()
         .build()

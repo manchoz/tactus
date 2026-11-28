@@ -84,3 +84,29 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
         run: cargo build --workspace --release --target aarch64-unknown-linux-gnu
+
+  cross-armv6:
+    name: Cross-Compile arm-unknown-linux-gnueabihf Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain with ARMv6 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: arm-unknown-linux-gnueabihf
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build release binaries for arm-unknown-linux-gnueabihf.2.36
+        run: cargo zigbuild --workspace --release --target arm-unknown-linux-gnueabihf.2.36

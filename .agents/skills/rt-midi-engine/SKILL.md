@@ -24,7 +24,7 @@ description: >-
 - `abl_link` on Linux uses `CLOCK_MONOTONIC_RAW`; `clock_nanosleep(TIMER_ABSTIME)` uses `CLOCK_MONOTONIC`. Bridge both domains explicitly in `crates/tactusd/src/clock.rs`.
 
 ## 3. Thread Pinning, RT Hardening & Ring Buffers
-- Call `pin_non_rt_threads()` to pin `main`, `tokio`, and `abl_link` Asio off `RT_PREFERRED_CORE` **before** spawning `rt-sync` or `tokio`.
+- Call `rt_os::recommended_async_workers(rt_os::online_cpu_count())` (`1..=3` workers: `3` on 4-core UNO Q / Pi 3B, `1` on single-core Pi Zero W) and `pin_non_rt_threads()` to pin `main`, `tokio`, and `abl_link` Asio off `RT_PREFERRED_CORE` **before** spawning `rt-sync` or `tokio`. On 1-core CPUs, `pin_non_rt_threads()` no-ops and `harden_current_thread()` clamps RT affinity to Core `0`.
 - Harden `rt-sync` onto Core `3` (`SCHED_FIFO` 75, `mlockall`) **only after** `AblLinkDriver::new()`.
 - **ZERO** heap allocations, mutexes, blocking I/O, or `tokio` calls inside the RT loop.
 - Communicate RT ↔ Async strictly via `rtrb` SPSC ring buffers (`Copy` items) or atomics.

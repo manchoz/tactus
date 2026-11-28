@@ -8,6 +8,27 @@ use tokio::io::unix::AsyncFd;
 #[cfg(target_os = "linux")]
 use tokio::io::Interest;
 
+/// Return the number of online logical CPUs (at least `1`).
+#[must_use]
+pub fn online_cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+}
+
+/// Recommend `tokio` worker thread count (`1..=3`), reserving one core for `rt-sync`.
+#[must_use]
+pub const fn recommended_async_workers(online_cpus: usize) -> usize {
+    let avail = online_cpus.saturating_sub(1);
+    if avail < 1 {
+        1
+    } else if avail > 3 {
+        3
+    } else {
+        avail
+    }
+}
+
 /// Restrict the calling thread (and child threads it subsequently spawns) to non-RT CPU cores,
 /// excluding `excluded_core` when at least 2 online cores exist.
 #[cfg(target_os = "linux")]
@@ -430,5 +451,16 @@ mod tests {
         pfd.revents = 0;
         let after = unsafe { libc::poll(&raw mut pfd, 1, 0) };
         assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn recommended_async_workers_scales_with_cpu_count() {
+        assert_eq!(recommended_async_workers(0), 1);
+        assert_eq!(recommended_async_workers(1), 1);
+        assert_eq!(recommended_async_workers(2), 1);
+        assert_eq!(recommended_async_workers(3), 2);
+        assert_eq!(recommended_async_workers(4), 3);
+        assert_eq!(recommended_async_workers(8), 3);
+        assert!(online_cpu_count() >= 1);
     }
 }
