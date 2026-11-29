@@ -15,7 +15,7 @@ tactus/
 │   ├── tactus-link-sys/              # FFI bindings + safe wrapper around extensions/abl_link
 │   ├── tactus-sync-core/             # Pure Rust sync state machine, OLS (up to 30 s), step detector, phase lock (no ALSA/OS deps)
 │   ├── tactus-protocol/              # Shared Command / Telemetry / Config types (serde JSON & TOML)
-│   └── tactusd/                      # Main daemon binary (RT thread + ALSA RawMIDI + tokio/axum + embedded web UI + MCU RPC + LED1)
+│   └── tactusd/                      # Main daemon binary (RT thread + ALSA RawMIDI + ALSA PCM/CTL CV sync + tokio/axum + embedded web UI + MCU RPC + LED1)
 │       └── web/                      # Vanilla HTML/CSS/JS/icons embedded via include_str!/include_bytes!
 ├── mcu/
 │   └── tactus-zephyr/                # STM32U585 Zephyr sketch using Arduino_RouterBridge (v1 LED matrix + RGB LED3, v2 OLED/encoder)
@@ -56,7 +56,7 @@ tactus/
    - When `[audio_sync] enabled = true`, pushes strictly `Copy` `AudioSyncEvent` items (converted to `CLOCK_MONOTONIC`) into a non-blocking `256`-slot `rtrb::Producer<AudioSyncEvent>` without ever blocking `rt-sync`.
 2. **Audio CV Sync Thread (`rt-audio`, `std::thread`, Cores 0–2, `SCHED_FIFO` prio `70`):**
    - Inherits the non-Core-`3` affinity mask from `pin_non_rt_threads()` and stays strictly below `rt-sync` (`75`).
-   - Sleeps idle with zero open PCM handle when disabled; when enabled, configures `ArduinoImolaHPH` via pure-Rust ALSA Control UAPI (`SNDRV_CTL_IOCTL_ELEM_INFO`/`WRITE`), opens `/dev/snd/pcmC*D0p` (`48 kHz` stereo `S16_LE`, `2` periods), and renders sample-accurate Clock (Left) + Reset (Right) pulses using `SNDRV_PCM_IOCTL_DELAY` and `2 * period_ns + 2 ms` lookahead.
+   - Sleeps idle with zero open PCM handle when disabled; when enabled, configures `ArduinoImolaHPH` via pure-Rust ALSA Control UAPI (`SNDRV_CTL_IOCTL_ELEM_INFO`/`WRITE`), opens `/dev/snd/pcmC*D0p` (`48 kHz` stereo `S16_LE`, `2` periods), re-primes `1` idle period on `EPIPE` recovery, and renders sample-accurate Clock (Left) + Reset (Right, `2 ms` pulse `3 ms` ahead of `Clock #0` with `min_clock_ns` separation guard) using `SNDRV_PCM_IOCTL_DELAY` and `2 * period_ns + 2 ms` lookahead.
 3. **Async Runtime (`tokio`, Cores 0–2, normal priority):**
    - **State Hub Task:** Wakes immediately on `rt_notify_rx` (`AsyncFd` on Linux, with a `250 ms` safety fallback poll; `50 ms` on non-Linux hosts), drains `FdReturn` / `TelemetrySnapshot`, updates `tokio::sync::watch::Sender<AppState>`, and dispatches `EngineCommand` to the RT thread.
    - **Web Server Task (`axum`):** Serves embedded UI + `/ws` WebSocket endpoint subscribed to `watch::Receiver<AppState>` with `TCP_NODELAY` enabled on accepted TCP sockets (`tap_io`).

@@ -6,7 +6,7 @@ For end-user setup, Web UI instructions, and hardware status legends, see the [E
 
 ## Architectural Highlights
 
-- **Userspace Real-Time Determinism:** Targets stock Debian Linux (and future Yocto QLI `meta-tactus`) without `PREEMPT_RT` or PipeWire — uses a dedicated `SCHED_FIFO` thread, `mlockall`, `CLOCK_MONOTONIC` absolute timers (`TIMER_ABSTIME`), CPU core affinity, and direct ALSA RawMIDI (`/dev/snd/midiC*D*`) I/O (keeping `/dev/snd/seq` optional for Yocto `meta-tactus`).
+- **Userspace Real-Time Determinism:** Targets stock Debian Linux (and future Yocto QLI `meta-tactus`) without `PREEMPT_RT` or PipeWire — uses a dedicated `SCHED_FIFO` sync thread (`rt-sync` at prio `75` on Core `3`), `mlockall`, `CLOCK_MONOTONIC` absolute timers (`TIMER_ABSTIME`), CPU core affinity, direct ALSA RawMIDI (`/dev/snd/midiC*D*`) I/O (keeping `/dev/snd/seq` optional for Yocto `meta-tactus`), and an optional `SCHED_FIFO 70` `rt-audio` worker off Core `3` using direct ALSA PCM/CTL UAPI for stereo CV Clock/Reset output.
 - **Strict RT vs. Async Separation:** The RT sync thread performs zero heap allocations, zero mutexes, zero blocking I/O, and zero `tokio` calls; the `tokio` control plane (`axum` HTTP/WebSocket, config persistence, MCU RPC) communicates exclusively through lock-free SPSC ring buffers (`rtrb`) with strictly `Copy` `TelemetrySnapshot` and `RtCommand` messages.
 - **Official Ableton Link C API:** Wraps `Ableton/link`'s `extensions/abl_link` C99 API (`tactus-link-sys`), avoiding custom Link protocol reimplementations.
 - **Yocto & Read-Only Rootfs Ready:** Offline builds with zero network/`git` activity in `build.rs`, dual prebuilt/vendored `abl_link` resolution, atomic state writes restricted to `/var/lib/tactus/config.toml`, and runtime state on `tmpfs` (`/run/tactus/`).
@@ -16,6 +16,7 @@ For end-user setup, Web UI instructions, and hardware status legends, see the [E
 - [SPEC.md](SPEC.md) — Functional, bidirectional sync algorithm, network, Web UI, and `config.toml` specifications
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Monorepo layout, threading model, protocol contract, and boot sequence
 - [MILESTONES.md](MILESTONES.md) — Phased execution and verification plan
+- [docs/cv-audio-sync-feasibility.md](docs/cv-audio-sync-feasibility.md) — UNO Media Carrier (`ASX00083`) Eurorack CV Clock & Reset hardware analysis and ZeroScope bench results
 - [AGENTS.md](AGENTS.md) — Non-negotiable architectural invariants and verification gates
 - `arduino-router` crate — [GitHub (`manchoz/arduino-router-rs`)](https://github.com/manchoz/arduino-router-rs) · [crates.io](https://crates.io/crates/arduino-router) · [docs.rs](https://docs.rs/arduino-router)
 
@@ -26,7 +27,7 @@ tactus/
 │   ├── tactus-protocol/        # Shared EngineCommand, Copy RtCommand/TelemetrySnapshot, AppState, TactusConfig
 │   ├── tactus-link-sys/        # Offline-safe build.rs + C99 FFI + safe RAII AblLink/SessionState wrappers
 │   ├── tactus-sync-core/       # Pure-Rust, OS-independent, zero-alloc bidirectional sync engine
-│   └── tactusd/                # Appliance daemon (RT sync engine, ALSA RawMIDI hotplug, atomic config, embedded Web UI, optional MCU RPC)
+│   └── tactusd/                # Appliance daemon (RT sync engine, ALSA RawMIDI hotplug, ALSA PCM/CTL CV audio sync, atomic config, embedded Web UI, optional MCU RPC)
 ├── mcu/
 │   └── tactus-zephyr/          # Optional UNO Q STM32U585 Zephyr sketch (Arduino_RouterBridge + 8x13 LED matrix)
 ├── system/                     # systemd, hostapd, dnsmasq, avahi, NetworkManager, kernel, scripts, release installers
@@ -147,7 +148,7 @@ CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
 cargo build --workspace --target aarch64-unknown-linux-gnu
 ```
 
-*(Note: `tactusd` talks directly to Linux kernel ALSA RawMIDI UAPI ioctls and `NETLINK_KOBJECT_UEVENT` via `libc`, so `cargo zigbuild` requires no target `libasound2-dev` or `libudev` sysroot.)*
+*(Note: `tactusd` talks directly to Linux kernel ALSA RawMIDI, PCM, and Control UAPI ioctls and `NETLINK_KOBJECT_UEVENT` via `libc`, so `cargo zigbuild` requires no target `libasound2-dev` or `libudev` sysroot.)*
 
 ### 5. Prebuilt `abl_link` Overrides (Yocto / BitBake Offline Builds)
 
@@ -258,5 +259,5 @@ journalctl -u tactusd -u tactus-ap -n 100 --no-pager
 
 - **Daemon binary:** `tactusd`
 - **mDNS hostname:** `tactus.local`
-- **Config path:** `/var/lib/tactus/config.toml` (override via `--config` or `TACTUS_CONFIG`; schema defined in [SPEC.md §5](SPEC.md#L65-L93))
+- **Config path:** `/var/lib/tactus/config.toml` (override via `--config` or `TACTUS_CONFIG`; schema defined in [SPEC.md §5](SPEC.md#L75-L113))
 - **Runtime socket / temp path:** `/run/tactus/` (`tmpfs`)

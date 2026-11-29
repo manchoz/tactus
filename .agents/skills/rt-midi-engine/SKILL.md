@@ -2,9 +2,10 @@
 name: rt-midi-engine
 description: >-
   Real-time audio/MIDI engine invariants for tactusd and tactus-sync-core:
-  ALSA RawMIDI exclusive-open lifecycle, multi-output fan-out, clock domain bridging,
-  CPU core pinning order, rtrb FdReturn safety, and Tokio AsyncFd registration.
-  Use when editing crates/tactusd/src/{rt,midi,control,clock}.rs or crates/tactus-sync-core/.
+  ALSA RawMIDI exclusive-open lifecycle, ALSA PCM/CTL UAPI & CV audio sync (rt-audio),
+  multi-output fan-out, clock domain bridging, CPU core pinning order, rtrb FdReturn safety,
+  and Tokio AsyncFd registration.
+  Use when editing crates/tactusd/src/{rt,midi,audio,control,clock}.rs or crates/tactus-sync-core/.
 ---
 
 # Real-Time MIDI & Link Engine Rules
@@ -30,3 +31,11 @@ description: >-
 - Communicate RT ↔ Async strictly via `rtrb` SPSC ring buffers (`Copy` items) or atomics.
 - Never drop `FdReturn`: keep a `256`-slot ring + stack `pending_fd_return` retry slot, and drain `fd_ret_rx` before `Shutdown` without spin-waiting.
 - On Linux `tokio 1.54+`, register raw descriptors inside Tokio via `unsafe { AsyncFd::register_with_interest(...) }` (never deprecated `with_interest`) and call `guard.clear_ready()` after draining `eventfd` to `WouldBlock`.
+
+## 4. ALSA PCM/CTL UAPI & CV Audio Sync (`rt-audio`)
+- **Pure-Rust UAPI & cross-arch struct layouts:** Open `/dev/snd/pcmC*D0p` and `/dev/snd/controlC*` directly via `libc` ioctls (zero `libasound`), sharing `pub(crate)` `io_none`/`ior`/`iow`/`iowr` from `rawmidi_uapi.rs`. Whenever changing ALSA UAPI structs/ioctls, verify both `aarch64-linux-gnu` (64-bit) and `arm-linux-gnueabihf` (32-bit) sizes/offsets against Zig's `<sound/asound.h>` (`zig cc -target ... -S`; avoid `-o -` leaving a stray `./-` file) — e.g., `SndPcmHwParams` is `608` B (64-bit) vs `604` B (32-bit); `SndCtlElemValue` is `1224` B vs `712` B with `_pad: u32` placing `value` at offset `72` on both.
+- **Card matching & period pinning:** Match playback devices by ALSA card name (`card_match`, default `ArduinoImolaHPH`) via `/dev/snd/controlC*` — never hardcode `card 0` (USB-MIDI adapters such as `WIDI Bud Pro` often enumerate as `card 0`). Pin `SNDRV_PCM_HW_PARAM_PERIODS` to `(2, 2)` first (fallback `(2, 4)`): passing `[2, 4]` lets `ArduinoImolaHPH` pick `4` periods (`1920` frames = `40 ms`) instead of `2` (`960` frames = `20 ms`).
+- **Continuous idle streaming & `EPIPE` recovery:** Keep PCM open continuously while enabled (streaming `0` unipolar or `-32767` bipolar when idle) so the codec PA never powers down and clicks into Eurorack inputs. On `EPIPE` underrun, call `pcm.prepare()` and re-prime `1` idle period before resuming normal writes.
+- **Priority, affinity & lookahead:** Run `rt-audio` at `SCHED_FIFO 70` (strictly `< rt-sync` `75`), inheriting non-Core-`3` affinity. Place pulses via `SNDRV_PCM_IOCTL_DELAY` and `lead_ns = 2 * period_ns + 2 ms` (`22 ms` at `10 ms` period) so pulses land sample-accurately (`±21 µs`) instead of quantizing to period edges.
+- **Eurorack Reset-before-Clock invariant:** On `Start`, fire a `2 ms` Right Reset pulse `3 ms` ahead of Left `Clock #0` (`1 ms` low gap) so modular sequencers finish resetting before beat 1. Track `min_clock_ns` on clamped pulses so negative `offset_ms` never collapses Reset onto `Clock #0`.
+- **RT event routing & transport gating:** Gate incoming MIDI-to-audio forwarding on `direction == MidiToLink` (never leak MIDI input into `rt-audio` during `LinkToMidi`). Drive `AudioSyncEvent.playing` from `engine.is_midi_transport_playing()` (never raw `snap.is_playing`, which is `true` during `LinkToMidi` `ArmedForStart` pre-roll and Link-only playback), latch `seen_first_event` in `AudioSyncSynth`, and emit `AudioSyncEventKind::Stop` on every `was_cv_playing -> !now_cv_playing` transition (direction switch, `Start/Stop Sync` off, `500 ms` MIDI timeout, shutdown) even when `clock_thru == false`.

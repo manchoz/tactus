@@ -56,10 +56,10 @@ Designed for setups where MIDI tempo changes rarely and rock-solid Link BPM stab
 ### 3.1 Optional Audio / CV Sync Output
 - Direct kernel ALSA PCM & Control UAPI (`/dev/snd/pcmC*D0p`, `/dev/snd/controlC*`) via `libc` ioctls with zero `libasound` dependency, matched by ALSA card name (`card_match`, default `"ArduinoImolaHPH"`).
 - Dedicated `rt-audio` worker (`SCHED_FIFO` prio `70`, pinned off Core `3`), fed by a non-blocking `rtrb` SPSC event ring from `rt-sync` in both `LinkToMidi` and `MidiToLink` modes.
-- Continuous `48 kHz` stereo `S16_LE` playback (`2` periods, `buf = 960` frames = `20 ms` on UNO Q) streaming idle level (`0` unipolar or `-32767` bipolar) when stopped so the codec PA never powers down or emits click transients.
+- Continuous `48 kHz` stereo `S16_LE` playback (`2` periods, `buf = 960` frames = `20 ms` on UNO Q) streaming idle level (`0` unipolar or `-32767` bipolar) when stopped so the codec PA never powers down or emits click transients; on `EPIPE` underrun, `rt-audio` calls `prepare()` and re-primes `1` idle period before resuming.
 - **Channel mapping (3.5 mm TRS-to-dual-TS on UNO Media Carrier `A2` Headphone Out):**
-  - **Left (Tip):** Configurable `1 | 2 | 4 | 24` PPQN Clock pulse (`1..=20 ms`, auto-clamped `< 45%` of period; gated by transport when `start_stop_sync = true`, free-running when `false`).
-  - **Right (Ring):** `2 ms` Reset pulse fired `3 ms` before `Clock #0` on `Start` (`1 ms` low gap before the first clock rising edge), plus optional `2 ms` Reset pulse on `Stop` (`reset_on_stop = true`).
+  - **Left (Tip):** Configurable `1 | 2 | 4 | 24` PPQN Clock pulse (`1..=20 ms`, auto-clamped `< 45%` of period; gated by active MIDI transport state via `is_midi_transport_playing()` when `start_stop_sync = true` — suppressing `LinkToMidi` quantized pre-roll until downbeat `Start` and emitting `Stop` cleanly on transport drop, direction switch, or `500 ms` MIDI timeout — and free-running when `start_stop_sync = false`).
+  - **Right (Ring):** `2 ms` Reset pulse fired `3 ms` before `Clock #0` on `Start` (`1 ms` low gap before the first clock rising edge, preserved via `min_clock_ns` clamping even under negative `offset_ms`), plus optional `2 ms` Reset pulse on `Stop` (`reset_on_stop = true`).
   - Signed latency offset (`-50.0..=50.0 ms`) aligned via `SNDRV_PCM_IOCTL_DELAY`.
 - On `ArduinoImolaHPH`, `tactusd` explicitly programs the `PM4125-CDC` `A2` headphone mixer (`LOHIFI`, companders off, `ADC2` off, `HPHL/R Volume = 20`, equal `RX_RX0`/`RX_RX1 = 84 + unoq_gain_db`), yielding **~+1.8 V peak / ~3.6 Vpp** flat-topped pulses (cable-only for low-threshold inputs; rack gain utility for ≥2.5 V inputs; see `docs/cv-audio-sync-feasibility.md`).
 

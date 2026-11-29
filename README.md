@@ -192,7 +192,8 @@ Installed automatically by the turnkey installer (unless `--skip-mcu` is passed)
 - **Cannot reach `http://tactus.local`:** Make sure your device is joined to the `Tactus` WiFi network (or same Ethernet LAN), or open **`http://10.42.0.1`** directly.
 - **Restore normal WiFi client mode (`wlan0`):** Run `./install.sh --rollback-ap` (macOS/Linux) or `.\install.ps1 -RollbackAp` (Windows) from the release package folder.
 - **Fast blinking red `LED1`:** Power-cycle the board; if it persists, inspect service logs over SSH as described in [DEVELOPMENT.md](DEVELOPMENT.md).
-- **Settings persistence:** All Web UI changes (direction, offsets, quantum, MIDI port rules) are saved automatically to `/var/lib/tactus/config.toml` across reboots (schema in [SPEC.md §5](SPEC.md#L65-L93)).
+- **CV / Audio Sync not triggering modules:** Confirm the 3.5 mm TRS-to-dual-TS cable is plugged into **`A2`** (Headphone Out, not `A3`), use a rack gain utility for `≥2.5 V` Eurorack inputs (for example Moog Labyrinth), and on UNO Q verify `remoteproc_audio_fixup.service` is active if `ArduinoImolaHPH` is not detected.
+- **Settings persistence:** All Web UI changes (direction, offsets, quantum, MIDI port rules, CV / Audio Sync) are saved automatically to `/var/lib/tactus/config.toml` across reboots (schema in [SPEC.md §5](SPEC.md#L75-L113)).
 
 ---
 
