@@ -151,11 +151,35 @@ pub fn harden_current_thread(preferred_core: usize, fifo_prio: i32) -> RtHardeni
     report
 }
 
-/// No-op RT hardening stub on non-Linux development hosts (e.g. macOS).
+/// Non-Linux stub for [`harden_current_thread`].
 #[cfg(not(target_os = "linux"))]
 #[must_use]
 pub fn harden_current_thread(_preferred_core: usize, _fifo_prio: i32) -> RtHardeningReport {
     RtHardeningReport::default()
+}
+
+/// Apply `SCHED_FIFO` priority to the calling thread without changing its CPU affinity.
+#[cfg(target_os = "linux")]
+pub fn set_current_thread_fifo(fifo_prio: i32) -> Result<i32, i32> {
+    // SAFETY: `libc::sched_param` is a plain C struct; `sched_priority` is initialized before use.
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+    param.sched_priority = fifo_prio;
+    // SAFETY: `pthread_self()` is valid for the current thread and `&raw const param` is initialized.
+    let sched_rc = unsafe {
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &raw const param)
+    };
+    if sched_rc == 0 {
+        Ok(fifo_prio)
+    } else {
+        Err(sched_rc)
+    }
+}
+
+/// Non-Linux stub for [`set_current_thread_fifo`].
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn set_current_thread_fifo(_fifo_prio: i32) -> Result<i32, i32> {
+    Ok(0)
 }
 
 /// Async-side sender used to wake the RT `poll()` loop without blocking.

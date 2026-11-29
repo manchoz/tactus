@@ -53,7 +53,11 @@ tactus/
    - Owns active ALSA RawMIDI file descriptors (handed off from async), `abl_link` session handle, `ClockBridge` (`CLOCK_MONOTONIC_RAW` <-> `CLOCK_MONOTONIC`), and `SyncEngine` from `tactus-sync-core`.
    - Polls incoming `Copy` `RtMessage` items (`RtCommand` + `AttachMidi`/`Shutdown`) from `rtrb::Consumer<RtMessage>` (non-blocking) and returns replaced/detached FDs over a `256`-slot `rtrb::Producer<FdReturn>` backed by a stack-resident `pending_fd_return` retry slot so `RawFd`s never drop.
    - Pushes `TelemetrySnapshot` items to `rtrb::Producer<TelemetrySnapshot>` with sticky `prev_snap` tracking (only advancing `prev_snap` when `push()` succeeds so dropped/full retries preserve discrete edge notifications) and signals `rt_notify_tx` (`eventfd` -> `AsyncFd` on Linux) on `FdReturn` pushes, discrete state transitions, every integer beat boundary (`beat_index`), and the `10 Hz` (`100 ms`) heartbeat (never on 24 PPQN ticks).
-2. **Async Runtime (`tokio`, Cores 0–2, normal priority):**
+   - When `[audio_sync] enabled = true`, pushes strictly `Copy` `AudioSyncEvent` items (converted to `CLOCK_MONOTONIC`) into a non-blocking `256`-slot `rtrb::Producer<AudioSyncEvent>` without ever blocking `rt-sync`.
+2. **Audio CV Sync Thread (`rt-audio`, `std::thread`, Cores 0–2, `SCHED_FIFO` prio `70`):**
+   - Inherits the non-Core-`3` affinity mask from `pin_non_rt_threads()` and stays strictly below `rt-sync` (`75`).
+   - Sleeps idle with zero open PCM handle when disabled; when enabled, configures `ArduinoImolaHPH` via pure-Rust ALSA Control UAPI (`SNDRV_CTL_IOCTL_ELEM_INFO`/`WRITE`), opens `/dev/snd/pcmC*D0p` (`48 kHz` stereo `S16_LE`, `2` periods), and renders sample-accurate Clock (Left) + Reset (Right) pulses using `SNDRV_PCM_IOCTL_DELAY` and `2 * period_ns + 2 ms` lookahead.
+3. **Async Runtime (`tokio`, Cores 0–2, normal priority):**
    - **State Hub Task:** Wakes immediately on `rt_notify_rx` (`AsyncFd` on Linux, with a `250 ms` safety fallback poll; `50 ms` on non-Linux hosts), drains `FdReturn` / `TelemetrySnapshot`, updates `tokio::sync::watch::Sender<AppState>`, and dispatches `EngineCommand` to the RT thread.
    - **Web Server Task (`axum`):** Serves embedded UI + `/ws` WebSocket endpoint subscribed to `watch::Receiver<AppState>` with `TCP_NODELAY` enabled on accepted TCP sockets (`tap_io`).
    - **Persistence Task:** Debounces config changes and executes atomic write (`config.toml.tmp` → `fsync` → `rename`).
@@ -74,6 +78,11 @@ Both WebSocket (JSON) and `arduino-router` (MessagePack-RPC) share the exact sam
   - `SetLinkTempoManual(f64)` (when in `LinkToMidi` mode)
   - `SetLinkPlaying(bool)` (when in `LinkToMidi` mode)
   - `SetRoundBpm(bool)` (when in `MidiToLink` mode)
+  - `SetAudioSyncEnabled(bool)`
+  - `SetAudioSyncPpqn(u8)` (`1 | 2 | 4 | 24`)
+  - `SetAudioSyncBipolar(bool)`
+  - `SetAudioSyncResetOnStop(bool)`
+  - `SetAudioSyncOffsetMs(f32)` (`-50.0..=50.0`)
 - **`TelemetrySnapshot` (strictly `Copy`, zero-alloc):**
   - `direction: Direction`
   - `lock_state: LockState` (`Unlocked` | `Acquiring` | `Locked`)
@@ -90,7 +99,7 @@ Both WebSocket (JSON) and `arduino-router` (MessagePack-RPC) share the exact sam
   - `midi_offset_ms: f32`
   - `round_bpm: bool`
 - **`AppState` (async control plane `watch::Sender<AppState>`):**
-  - Wraps `telemetry: TelemetrySnapshot` alongside `available_midi_ports: Vec<MidiPortInfo>`, `selected_midi_input: Option<String>`, `selected_midi_outputs: Vec<String>`, `midi_input_match: String`, and `midi_output_matches: Vec<String>`.
+  - Wraps `telemetry: TelemetrySnapshot` alongside `available_midi_ports: Vec<MidiPortInfo>`, `selected_midi_input: Option<String>`, `selected_midi_outputs: Vec<String>`, `midi_input_match: String`, `midi_output_matches: Vec<String>`, and `audio_sync: AudioSyncStatus`.
 
 ## 4. `tactus-link-sys` Dual Build Strategy (Debian + Yocto)
 `build.rs` checks in order:

@@ -37,6 +37,16 @@ pub enum EngineCommand {
     SetLinkPlaying(bool),
     /// Enable or disable integer BPM rounding in `MidiToLink` mode.
     SetRoundBpm(bool),
+    /// Enable or disable ALSA audio CV clock/reset output.
+    SetAudioSyncEnabled(bool),
+    /// Set audio CV clock PPQN (`1`, `2`, `4`, or `24`).
+    SetAudioSyncPpqn(u8),
+    /// Set audio CV pulse polarity (`false` = unipolar, `true` = bipolar).
+    SetAudioSyncBipolar(bool),
+    /// Enable or disable emitting a Reset pulse on transport stop.
+    SetAudioSyncResetOnStop(bool),
+    /// Set signed audio CV latency offset in milliseconds (`-50.0..=50.0`).
+    SetAudioSyncOffsetMs(f32),
 }
 
 /// Strictly `Copy`, zero-allocation command subset sent over `rtrb` to the `SCHED_FIFO` RT thread.
@@ -78,6 +88,12 @@ impl TryFrom<&EngineCommand> for RtCommand {
             EngineCommand::SetLinkTempoManual(bpm) => Ok(Self::SetLinkTempoManual(bpm)),
             EngineCommand::SetLinkPlaying(playing) => Ok(Self::SetLinkPlaying(playing)),
             EngineCommand::SetRoundBpm(enabled) => Ok(Self::SetRoundBpm(enabled)),
+            // Audio CV sync is driven by the async control plane + dedicated `rt-audio` thread.
+            EngineCommand::SetAudioSyncEnabled(_)
+            | EngineCommand::SetAudioSyncPpqn(_)
+            | EngineCommand::SetAudioSyncBipolar(_)
+            | EngineCommand::SetAudioSyncResetOnStop(_)
+            | EngineCommand::SetAudioSyncOffsetMs(_) => Err(()),
         }
     }
 }

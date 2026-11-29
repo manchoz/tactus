@@ -193,6 +193,81 @@
       </p>
     </section>
 
+    <section class="card control-card" aria-label="CV Audio Sync">
+      <div class="switch-row">
+        <div>
+          <div class="control-title">CV / Audio Sync</div>
+          <div id="cv-status-sub" class="control-sub">Disabled</div>
+        </div>
+        <button id="cv-enable-toggle" type="button" class="switch" role="switch" aria-checked="false" aria-label="CV Audio Sync">
+          <span class="switch-thumb"></span>
+        </button>
+      </div>
+
+      <div id="cv-controls" class="control-card hidden">
+        <div class="divider"></div>
+
+        <div class="quantum-block">
+          <div class="quantum-header">
+            <span class="control-title">Clock PPQN</span>
+            <span class="control-sub">Left: Clock · Right: Reset</span>
+          </div>
+          <div class="segmented segmented-4" role="group" aria-label="CV Clock PPQN">
+            <button type="button" class="seg-btn" data-cv-ppqn="1">1</button>
+            <button type="button" class="seg-btn" data-cv-ppqn="2">2</button>
+            <button type="button" class="seg-btn active" data-cv-ppqn="4">4</button>
+            <button type="button" class="seg-btn" data-cv-ppqn="24">24</button>
+          </div>
+        </div>
+
+        <div class="quantum-block">
+          <div class="quantum-header">
+            <span class="control-title">Pulse Polarity</span>
+          </div>
+          <div class="segmented segmented-2" role="group" aria-label="CV Pulse Polarity">
+            <button type="button" class="seg-btn active" data-cv-bipolar="false">Unipolar (0/+1.8 V)</button>
+            <button type="button" class="seg-btn" data-cv-bipolar="true">Bipolar (&plusmn;1.8 V)</button>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div class="control-title">Reset on Stop</div>
+            <div class="control-sub">Emit Right Reset pulse on Stop</div>
+          </div>
+          <button id="cv-reset-stop-toggle" type="button" class="switch" role="switch" aria-checked="false" aria-label="Reset on Stop">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="offset-block">
+          <div class="offset-header">
+            <span class="control-title">CV Latency Offset</span>
+            <div class="offset-actions">
+              <span id="cv-offset-readout" class="mono-val">+0.0 ms</span>
+              <button id="cv-offset-reset" type="button" class="btn btn-ghost btn-xs">0 ms</button>
+            </div>
+          </div>
+          <div class="slider-row">
+            <button id="cv-offset-minus" type="button" class="btn btn-step btn-sm" aria-label="Decrease CV offset 0.5 ms">-0.5</button>
+            <input id="cv-offset-slider" type="range" min="-50" max="50" step="0.5" value="0" aria-label="CV Latency Offset in milliseconds">
+            <button id="cv-offset-plus" type="button" class="btn btn-step btn-sm" aria-label="Increase CV offset 0.5 ms">+0.5</button>
+          </div>
+          <div class="slider-scale" aria-hidden="true">
+            <span>-50 ms</span>
+            <span>0</span>
+            <span>+50 ms</span>
+          </div>
+        </div>
+
+        <div class="control-sub">
+          A2 Headphone Out (TRS&rarr;2&times;TS) &bull; ~1.8 V peak; use rack gain for &ge;2.5 V inputs.
+        </div>
+      </div>
+    </section>
+
     <footer class="app-footer">
       tac•tus is an independent open-source project, not affiliated with Ableton AG. Ableton&reg; and Link&trade; are trademarks of Ableton AG.
     </footer>

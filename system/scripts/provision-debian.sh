@@ -699,7 +699,6 @@ trim_services() {
     man-db.timer
     dpkg-db-backup.timer
     e2scrub_all.timer
-    remoteproc_audio_fixup.service
     debos-grow-rootfs.service
     networking.service
     NetworkManager-wait-online.service
@@ -714,6 +713,12 @@ trim_services() {
       systemctl disable --now "$unit" 2>/dev/null || true
     fi
   done
+
+  # Keep remoteproc_audio_fixup.service enabled on UNO Q so ADSP/ArduinoImolaHPH boots for CV audio sync.
+  if systemctl list-unit-files remoteproc_audio_fixup.service --no-legend 2>/dev/null | grep -q remoteproc_audio_fixup.service; then
+    systemctl unmask remoteproc_audio_fixup.service 2>/dev/null || true
+    systemctl enable remoteproc_audio_fixup.service 2>/dev/null || true
+  fi
 
   # Stop and mask D-Bus-activated desktop daemons and x86/unused vendor daemons
   # so USB-MIDI hotplug or D-Bus activation cannot respawn them.

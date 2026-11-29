@@ -53,6 +53,16 @@ Designed for setups where MIDI tempo changes rarely and rock-solid Link BPM stab
 - Select 1 MIDI input (`input_port_match`) and up to 8 simultaneous MIDI outputs (`output_port_matches`) matched by persistent card/port name substring or `hw:C,D,S` in `config.toml`.
 - Automatically handle USB hotplug (`NETLINK_KOBJECT_UEVENT` + 5 s fallback rescan) and per-output fault isolation without restarting `tactusd`.
 
+### 3.1 Optional Audio / CV Sync Output
+- Direct kernel ALSA PCM & Control UAPI (`/dev/snd/pcmC*D0p`, `/dev/snd/controlC*`) via `libc` ioctls with zero `libasound` dependency, matched by ALSA card name (`card_match`, default `"ArduinoImolaHPH"`).
+- Dedicated `rt-audio` worker (`SCHED_FIFO` prio `70`, pinned off Core `3`), fed by a non-blocking `rtrb` SPSC event ring from `rt-sync` in both `LinkToMidi` and `MidiToLink` modes.
+- Continuous `48 kHz` stereo `S16_LE` playback (`2` periods, `buf = 960` frames = `20 ms` on UNO Q) streaming idle level (`0` unipolar or `-32767` bipolar) when stopped so the codec PA never powers down or emits click transients.
+- **Channel mapping (3.5 mm TRS-to-dual-TS on UNO Media Carrier `A2` Headphone Out):**
+  - **Left (Tip):** Configurable `1 | 2 | 4 | 24` PPQN Clock pulse (`1..=20 ms`, auto-clamped `< 45%` of period; gated by transport when `start_stop_sync = true`, free-running when `false`).
+  - **Right (Ring):** `2 ms` Reset pulse fired `3 ms` before `Clock #0` on `Start` (`1 ms` low gap before the first clock rising edge), plus optional `2 ms` Reset pulse on `Stop` (`reset_on_stop = true`).
+  - Signed latency offset (`-50.0..=50.0 ms`) aligned via `SNDRV_PCM_IOCTL_DELAY`.
+- On `ArduinoImolaHPH`, `tactusd` explicitly programs the `PM4125-CDC` `A2` headphone mixer (`LOHIFI`, companders off, `ADC2` off, `HPHL/R Volume = 20`, equal `RX_RX0`/`RX_RX1 = 84 + unoq_gain_db`), yielding **~+1.8 V peak / ~3.6 Vpp** flat-topped pulses (cable-only for low-threshold inputs; rack gain utility for ≥2.5 V inputs; see `docs/cv-audio-sync-feasibility.md`).
+
 ## 4. Network & Mobile Web UI Specification
 - **WiFi AP:** Dedicated local AP (`hostapd`) tuned for low-latency Ableton Link UDP multicast (`country_code=IT`, `multicast_to_unicast=1` when supported by driver — ignored by Raspberry Pi `brcmfmac`, `dtim_period=1`, `ap_isolate=0`), defaulting to 5 GHz non-DFS channel `36` (`5180 MHz`, `20 MHz` VHT) on radios whose kernel permits 5 GHz AP mode, with immediate 2.4 GHz channel `11` (`2462 MHz`, `20 MHz`, clear of BLE advertising channels `2402`/`2426`/`2480 MHz`) selection on 2.4 GHz-only radios or automatic fallback when 5 GHz channel `36` is `NO-IR` (for example on the stock UNO Q kernel).
 - **DHCP/mDNS & Zeroconf Discovery:** Subnet `10.42.0.1/24`. `dnsmasq` MUST omit default router (`dhcp-option=3`) and DNS (`dhcp-option=6`) to prevent iOS/Android Captive Portal prompts and keep cellular data usable. Avahi announces `tactus.local` along with `_tactus._tcp` (port `80`, TXT keys `app`, `version`, `board`, `serial_number`, `path`, `ws`, `ap_ssid`, `ssh`) and `_http._tcp` (port `80`, `path=/`) on all active IP interfaces (`wlan0` AP and Ethernet), while stock `_arduino._tcp` (`arduino.service`) is disabled when trimmed.
@@ -60,7 +70,7 @@ Designed for setups where MIDI tempo changes rarely and rock-solid Link BPM stab
   - Meta tags for iOS fullscreen Home Screen app (`apple-mobile-web-app-capable`, `apple-mobile-web-app-status-bar-style`, SVG/PNG touch icon).
   - WebSocket `/ws` pushing telemetry snapshots at `10–15 Hz` (plus immediate push on state/downbeat change).
   - Automatic silent reconnect on `document.visibilitychange` and network resume, immediately hydrating UI from a full state snapshot.
-  - Core controls: Direction toggle (`Link → MIDI` / `MIDI → Link`), Start/Stop Sync toggle, Play/Stop transport control (`Link → MIDI`), Round BPM toggle (`MIDI → Link`), BPM & Lock status readout, Link peer count, Downbeat indicator, Latency offset slider (`±50 ms`), MIDI input/output port selectors (up to `8` simultaneous outputs), Resync button, and feature-detected Screen Wake Lock (`navigator.wakeLock` when available in secure contexts).
+  - Core controls: Direction toggle (`Link → MIDI` / `MIDI → Link`), Start/Stop Sync toggle, Play/Stop transport control (`Link → MIDI`), Round BPM toggle (`MIDI → Link`), BPM & Lock status readout, Link peer count, Downbeat indicator, Latency offset slider (`±50 ms`), MIDI input/output port selectors (up to `8` simultaneous outputs), CV / Audio Sync controls (enable, PPQN, polarity, reset on stop, CV latency offset), Resync button, and feature-detected Screen Wake Lock (`navigator.wakeLock` when available in secure contexts).
 
 ## 5. Configuration Schema (`/var/lib/tactus/config.toml`)
 ```toml
@@ -83,6 +93,16 @@ max_phase_nudge_ms = 1.0
 [midi]
 input_port_match = "WIDI"         # Substring match on ALSA RawMIDI port name
 output_port_matches = ["WIDI"]    # Up to 8 output port match rules (legacy output_port_match supported)
+
+[audio_sync]
+enabled = false                   # Continuous stereo ALSA PCM CV Clock (L) + Reset (R)
+card_match = "ArduinoImolaHPH"    # ALSA card ID/name match
+ppqn = 4                          # 1 | 2 | 4 | 24
+pulse_width_ms = 10               # 1..=20 ms (auto-clamped < 45% of clock period)
+bipolar = false                   # false = 0..+FS, true = -FS..+FS
+reset_on_stop = false             # Also emit 2 ms Reset pulse on Stop
+offset_ms = 0.0                   # -50.0..=50.0 ms CV latency alignment
+unoq_gain_db = 6                  # 0..=6 dB boost above 0 dB on UNO Q PM4125 (6 -> ~1.8 V flat-top)
 
 [web]
 listen_addr = "0.0.0.0:80"

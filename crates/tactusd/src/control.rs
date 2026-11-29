@@ -13,13 +13,14 @@ use std::time::Duration;
 
 use rtrb::{Consumer, Producer};
 use tactus_protocol::{
-    normalize_output_matches, AppState, EngineCommand, MidiPortInfo, RtCommand, TactusConfig,
-    TelemetrySnapshot,
+    is_valid_audio_ppqn, normalize_output_matches, AppState, EngineCommand, MidiPortInfo,
+    RtCommand, TactusConfig, TelemetrySnapshot,
 };
 use tactus_sync_core::{MAX_VALID_BPM, MIN_VALID_BPM};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use crate::audio::AudioSyncController;
 use crate::config_store::ConfigPersister;
 use crate::log::{log_error, log_info, log_warn};
 use crate::mcu;
@@ -57,6 +58,8 @@ pub struct ControlPlaneArgs {
     pub config_path: PathBuf,
     /// MIDI backend used on the async control plane for port enumeration and opening.
     pub backend: Arc<dyn MidiBackend>,
+    /// Handle to the dedicated `rt-audio` CV pulse worker thread.
+    pub audio_ctrl: AudioSyncController,
     /// SPSC producer sending [`RtMessage`] commands and FD swaps to `rt-sync`.
     pub rt_cmd_tx: Producer<RtMessage>,
     /// SPSC consumer receiving [`TelemetrySnapshot`] updates from `rt-sync`.
@@ -75,6 +78,7 @@ struct StateHub {
     config: TactusConfig,
     persister: ConfigPersister,
     backend: Arc<dyn MidiBackend>,
+    audio_ctrl: AudioSyncController,
     rt_cmd_tx: Producer<RtMessage>,
     tel_rx: Consumer<TelemetrySnapshot>,
     fd_ret_rx: Consumer<FdReturn>,
@@ -121,6 +125,18 @@ impl StateHub {
                     .clone_from(&self.config.midi.output_port_matches);
             }
             changed
+        });
+    }
+
+    fn publish_audio_state(&self) {
+        let next = self.audio_ctrl.status();
+        self.state_tx.send_if_modified(|state| {
+            if state.audio_sync != next {
+                state.audio_sync = next;
+                true
+            } else {
+                false
+            }
         });
     }
 
@@ -352,6 +368,44 @@ impl StateHub {
                 self.persister.schedule_save(self.config.clone());
                 self.reconcile_midi().await;
             }
+            EngineCommand::SetAudioSyncEnabled(enabled) => {
+                self.config.audio_sync.enabled = enabled;
+                self.audio_ctrl.apply_config(&self.config.audio_sync);
+                self.publish_audio_state();
+                self.persister.schedule_save(self.config.clone());
+            }
+            EngineCommand::SetAudioSyncPpqn(ppqn) => {
+                if !is_valid_audio_ppqn(ppqn) {
+                    log_warn!("ignoring invalid SetAudioSyncPpqn({ppqn})");
+                    return;
+                }
+                self.config.audio_sync.ppqn = ppqn;
+                self.audio_ctrl.apply_config(&self.config.audio_sync);
+                self.publish_audio_state();
+                self.persister.schedule_save(self.config.clone());
+            }
+            EngineCommand::SetAudioSyncBipolar(bipolar) => {
+                self.config.audio_sync.bipolar = bipolar;
+                self.audio_ctrl.apply_config(&self.config.audio_sync);
+                self.publish_audio_state();
+                self.persister.schedule_save(self.config.clone());
+            }
+            EngineCommand::SetAudioSyncResetOnStop(reset_on_stop) => {
+                self.config.audio_sync.reset_on_stop = reset_on_stop;
+                self.audio_ctrl.apply_config(&self.config.audio_sync);
+                self.publish_audio_state();
+                self.persister.schedule_save(self.config.clone());
+            }
+            EngineCommand::SetAudioSyncOffsetMs(offset_ms) => {
+                if !offset_ms.is_finite() || !(-50.0..=50.0).contains(&offset_ms) {
+                    log_warn!("ignoring out-of-bounds SetAudioSyncOffsetMs({offset_ms})");
+                    return;
+                }
+                self.config.audio_sync.offset_ms = offset_ms;
+                self.audio_ctrl.apply_config(&self.config.audio_sync);
+                self.publish_audio_state();
+                self.persister.schedule_save(self.config.clone());
+            }
             other => {
                 let Ok(rt_cmd) = RtCommand::try_from(&other) else {
                     return;
@@ -548,6 +602,7 @@ pub async fn run_control_plane(args: ControlPlaneArgs) {
         },
         midi_input_match: args.config.midi.input_port_match.clone(),
         midi_output_matches: args.config.midi.output_port_matches.clone(),
+        audio_sync: args.audio_ctrl.status(),
         ..AppState::default()
     };
 
@@ -590,6 +645,7 @@ pub async fn run_control_plane(args: ControlPlaneArgs) {
         config: args.config,
         persister: ConfigPersister::spawn(args.config_path),
         backend: args.backend,
+        audio_ctrl: args.audio_ctrl,
         rt_cmd_tx: args.rt_cmd_tx,
         tel_rx: args.tel_rx,
         fd_ret_rx: args.fd_ret_rx,
@@ -664,6 +720,7 @@ pub async fn run_control_plane(args: ControlPlaneArgs) {
                     hotplug_deadline = Some(Instant::now() + HOTPLUG_DEBOUNCE);
                 }
                 hub.drain_telemetry();
+                hub.publish_audio_state();
             }
         }
     }
@@ -675,6 +732,7 @@ pub async fn run_control_plane(args: ControlPlaneArgs) {
         stop_optional_task("status LED task", led_handle),
     );
 
+    hub.audio_ctrl.shutdown();
     hub.persister.shutdown().await;
 
     let _ = hub.drain_rt_returns();
@@ -992,10 +1050,17 @@ mod tests {
                 }
             });
 
+            let (_audio_tx, audio_rx) = RingBuffer::new(4);
+            let audio_ctrl = AudioSyncController::spawn(
+                &config.audio_sync,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                audio_rx,
+            );
             let hub = StateHub {
                 config,
                 persister: ConfigPersister::spawn(cfg_path),
                 backend: Arc::clone(&backend) as Arc<dyn MidiBackend>,
+                audio_ctrl,
                 rt_cmd_tx,
                 tel_rx,
                 fd_ret_rx,
@@ -1029,6 +1094,7 @@ mod tests {
             }
             let _ = self.hub.drain_rt_returns();
             drop(self.wake_rx.take());
+            self.hub.audio_ctrl.shutdown();
             self.hub.persister.shutdown().await;
             let _ = std::fs::remove_dir_all(&self.temp_dir);
         }

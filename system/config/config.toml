@@ -18,6 +18,16 @@ max_phase_nudge_ms = 1.0
 input_port_match = "WIDI"
 output_port_matches = ["WIDI"]
 
+[audio_sync]
+enabled = false
+card_match = "ArduinoImolaHPH"
+ppqn = 4
+pulse_width_ms = 10
+bipolar = false
+reset_on_stop = false
+offset_ms = 0.0
+unoq_gain_db = 6
+
 [web]
 listen_addr = "0.0.0.0:80"
 

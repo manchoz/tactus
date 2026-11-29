@@ -53,6 +53,17 @@
     midiInStatus: document.getElementById("midi-in-status"),
     midiOutStatus: document.getElementById("midi-out-status"),
     midiEmptyHint: document.getElementById("midi-empty-hint"),
+    cvStatusSub: document.getElementById("cv-status-sub"),
+    cvEnableToggle: document.getElementById("cv-enable-toggle"),
+    cvControls: document.getElementById("cv-controls"),
+    cvPpqnButtons: Array.from(document.querySelectorAll("[data-cv-ppqn]")),
+    cvBipolarButtons: Array.from(document.querySelectorAll("[data-cv-bipolar]")),
+    cvResetStopToggle: document.getElementById("cv-reset-stop-toggle"),
+    cvOffsetReadout: document.getElementById("cv-offset-readout"),
+    cvOffsetReset: document.getElementById("cv-offset-reset"),
+    cvOffsetMinus: document.getElementById("cv-offset-minus"),
+    cvOffsetPlus: document.getElementById("cv-offset-plus"),
+    cvOffsetSlider: document.getElementById("cv-offset-slider"),
   };
 
   let ws = null;
@@ -65,6 +76,9 @@
   let isDraggingOffset = false;
   let offsetSettleTimer = null;
   let lastOffsetSentAt = 0;
+  let isDraggingCvOffset = false;
+  let cvOffsetSettleTimer = null;
+  let lastCvOffsetSentAt = 0;
   let lastRenderedBeats = 0;
   let lastActiveBeatIdx = -1;
   let phaseRafId = null;
@@ -866,6 +880,68 @@
     els.midiEmptyHint.classList.toggle("hidden", ports.length > 0);
     renderInputPortSelect(state);
     renderOutputPortList(state);
+    renderAudioSync(state.audio_sync);
+  }
+
+  function renderAudioSync(cv) {
+    if (!cv || !els.cvEnableToggle) {
+      return;
+    }
+    const enabled = Boolean(cv.enabled);
+    els.cvEnableToggle.setAttribute("aria-checked", String(enabled));
+    els.cvControls.classList.toggle("hidden", !enabled);
+
+    if (!enabled) {
+      els.cvStatusSub.textContent = "Disabled";
+    } else if (cv.active) {
+      els.cvStatusSub.textContent = `Active · ${cv.attached_card || cv.card_match}`;
+    } else {
+      els.cvStatusSub.textContent = cv.error || `Waiting for ${cv.card_match}`;
+    }
+
+    for (const btn of els.cvPpqnButtons) {
+      btn.classList.toggle("active", Number(btn.dataset.cvPpqn) === Number(cv.ppqn));
+    }
+    const isBipolar = Boolean(cv.bipolar);
+    for (const btn of els.cvBipolarButtons) {
+      btn.classList.toggle("active", (btn.dataset.cvBipolar === "true") === isBipolar);
+    }
+    els.cvResetStopToggle.setAttribute("aria-checked", String(Boolean(cv.reset_on_stop)));
+
+    if (!isDraggingCvOffset) {
+      const snapped = snapHalfMs(cv.offset_ms || 0);
+      els.cvOffsetSlider.value = String(snapped);
+      els.cvOffsetReadout.textContent = formatSignedMs(snapped);
+    }
+  }
+
+  function applyCvOffsetValue(rawValue, forceSend) {
+    const snapped = snapHalfMs(Number(rawValue));
+    els.cvOffsetSlider.value = String(snapped);
+    els.cvOffsetReadout.textContent = formatSignedMs(snapped);
+    const now = Date.now();
+    if (forceSend || now - lastCvOffsetSentAt >= OFFSET_THROTTLE_MS) {
+      lastCvOffsetSentAt = now;
+      sendCommand({ set_audio_sync_offset_ms: snapped });
+    }
+  }
+
+  function beginCvOffsetDrag() {
+    isDraggingCvOffset = true;
+    if (cvOffsetSettleTimer !== null) {
+      clearTimeout(cvOffsetSettleTimer);
+      cvOffsetSettleTimer = null;
+    }
+  }
+
+  function endCvOffsetDrag() {
+    if (cvOffsetSettleTimer !== null) {
+      clearTimeout(cvOffsetSettleTimer);
+    }
+    cvOffsetSettleTimer = setTimeout(() => {
+      isDraggingCvOffset = false;
+      cvOffsetSettleTimer = null;
+    }, DRAG_SETTLE_MS);
   }
 
   function applyOffsetValue(rawValue, forceSend) {
@@ -1032,6 +1108,70 @@
   els.midiInSelect.addEventListener("change", () => {
     const outputs = latestState ? latestState.midi_output_matches || [] : [];
     sendMidiPorts(els.midiInSelect.value, outputs);
+  });
+
+  els.cvEnableToggle.addEventListener("click", () => {
+    const current = els.cvEnableToggle.getAttribute("aria-checked") === "true";
+    const next = !current;
+    if (sendCommand({ set_audio_sync_enabled: next })) {
+      els.cvEnableToggle.setAttribute("aria-checked", String(next));
+      els.cvControls.classList.toggle("hidden", !next);
+    }
+  });
+
+  for (const btn of els.cvPpqnButtons) {
+    btn.addEventListener("click", () => {
+      const ppqn = Number(btn.dataset.cvPpqn);
+      if (Number.isFinite(ppqn)) {
+        sendCommand({ set_audio_sync_ppqn: ppqn });
+      }
+    });
+  }
+
+  for (const btn of els.cvBipolarButtons) {
+    btn.addEventListener("click", () => {
+      sendCommand({ set_audio_sync_bipolar: btn.dataset.cvBipolar === "true" });
+    });
+  }
+
+  els.cvResetStopToggle.addEventListener("click", () => {
+    const current = els.cvResetStopToggle.getAttribute("aria-checked") === "true";
+    const next = !current;
+    if (sendCommand({ set_audio_sync_reset_on_stop: next })) {
+      els.cvResetStopToggle.setAttribute("aria-checked", String(next));
+    }
+  });
+
+  els.cvOffsetSlider.addEventListener("pointerdown", beginCvOffsetDrag);
+  els.cvOffsetSlider.addEventListener("touchstart", beginCvOffsetDrag, { passive: true });
+  els.cvOffsetSlider.addEventListener("pointerup", endCvOffsetDrag);
+  els.cvOffsetSlider.addEventListener("pointercancel", endCvOffsetDrag);
+  els.cvOffsetSlider.addEventListener("touchend", endCvOffsetDrag);
+  els.cvOffsetSlider.addEventListener("input", (event) => {
+    applyCvOffsetValue(event.target.value, false);
+  });
+  els.cvOffsetSlider.addEventListener("change", (event) => {
+    applyCvOffsetValue(event.target.value, true);
+    endCvOffsetDrag();
+  });
+
+  els.cvOffsetReset.addEventListener("click", () => {
+    isDraggingCvOffset = false;
+    applyCvOffsetValue(0, true);
+  });
+
+  els.cvOffsetMinus.addEventListener("click", () => {
+    beginCvOffsetDrag();
+    const base = Number(els.cvOffsetSlider.value);
+    applyCvOffsetValue(base - 0.5, true);
+    endCvOffsetDrag();
+  });
+
+  els.cvOffsetPlus.addEventListener("click", () => {
+    beginCvOffsetDrag();
+    const base = Number(els.cvOffsetSlider.value);
+    applyCvOffsetValue(base + 0.5, true);
+    endCvOffsetDrag();
   });
 
   // Page Visibility / iOS Lock-Unlock / Network Resume silent recovery

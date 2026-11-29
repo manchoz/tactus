@@ -6,6 +6,7 @@
 
 - **Bidirectional Sync:** Run **Link → MIDI** (Ableton Link sets the tempo and drives your MIDI hardware) or **MIDI → Link** (a hardware drum machine or sequencer drives Ableton Link smoothly without tempo jitter).
 - **Up to 8 MIDI Outputs + Hotplug:** Plug in USB-MIDI hubs or multiple instruments anytime; tac•tus remembers your selected ports, attaches them automatically, and can relay incoming MIDI clock (`MIDI Clock Thru`) with built-in loop protection.
+- **Optional Eurorack CV / Audio Sync:** Output sample-accurate stereo Clock (`1`, `2`, `4`, or `24` PPQN on Left) and Reset (`2 ms` pre-clock pulse on Right) over ALSA stereo audio—verified on the **Arduino UNO Media Carrier** (`A2` Headphone Out) with **Instruo Tàgh** and **Moog Labyrinth**.
 - **Built-In WiFi Access Point:** Broadcasts the `Tactus` network (5 GHz channel `36` with automatic 2.4 GHz channel `11` fallback) without a captive portal, so your phone or iPad keeps using cellular data. Ethernet is also supported.
 - **Mobile Web App:** Control tempo, direction, latency offset, and MIDI routing from any browser at `http://tactus.local`, or save it to your iOS/Android Home Screen as a fullscreen app.
 - **At-a-Glance Hardware Feedback:** On the Arduino UNO Q, the onboard RGB `LED1` and optional 8×13 LED matrix + `LED3` show connection, sync direction, lock state, and beat/downbeat pulses.
@@ -136,6 +137,13 @@ On WiFi-only boards (such as Pi Zero W / Zero 2 W / 3A+), the script stages ever
 - **`MIDI Outputs`:** Toggle up to **8** simultaneous MIDI output ports. Each row shows a live status tag (`Active`, `Relay`, `Idle`, `IN · loop blocked`, `Attaching`, `Max 8`, or `Waiting` when unplugged).
 - **Hotplug & Remembered Rules:** Unplugged devices stay remembered so they re-attach automatically when reconnected, or you can click **`Remove`** to forget an unplugged port.
 
+### CV / Audio Sync (Eurorack / Modular)
+
+- **Enable & Status:** Toggle **`CV / Audio Sync`** on to stream continuous `48 kHz` stereo CV pulses over ALSA (default card match: `ArduinoImolaHPH` on the Arduino UNO Media Carrier). Works in both `Link → MIDI` and `MIDI → Link` modes.
+- **Cable & Channel Mapping (`A2` Headphone Out):** Use a standard **3.5 mm TRS-to-dual-TS splitter** into **Eurorack inputs only** (**Left / Tip** = Clock, **Right / Ring** = Reset). Do not use `A3` (differential Ear Out) with mono TS cables.
+- **Controls:** Choose **Clock PPQN** (`1`, `2`, `4`, or `24`), **Pulse Polarity** (`Unipolar 0/+1.8 V` or `Bipolar ±1.8 V`), **`Reset on Stop`**, and **`CV Latency Offset`** (`-50.0` to `+50.0 ms`). On `Start`, a `2 ms` Reset pulse fires `3 ms` before `Clock #0` so modular sequencers finish resetting cleanly before the first beat.
+- **Voltage Note:** The UNO Q `PM4125` headphone stage outputs **~+1.8 V peak (~3.6 Vpp)**—enough cable-only for low-threshold modules (e.g., Instruo Tàgh, Korg Volca, Pocket Operators); higher-threshold inputs (e.g., Moog Labyrinth ≥2.5 V) require a rack gain/attenuverter utility. See [docs/cv-audio-sync-feasibility.md](docs/cv-audio-sync-feasibility.md) for bench measurements.
+
 ### Typical Setups
 
 1. **Hardware Synths Following Ableton Live / iPad (`Link → MIDI`):**
@@ -194,6 +202,7 @@ Installed automatically by the turnkey installer (unless `--skip-mcu` is passed)
 - [SPEC.md](SPEC.md) — Bidirectional sync algorithm, network, Web UI, and `config.toml` specifications
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Threading model, RT/async protocol contract, and boot sequence
 - [MILESTONES.md](MILESTONES.md) — Phased execution and verification plan
+- [docs/cv-audio-sync-feasibility.md](docs/cv-audio-sync-feasibility.md) — UNO Media Carrier (`ASX00083`) Eurorack CV Clock & Reset feasibility study and ZeroScope bench measurements
 - [AGENTS.md](AGENTS.md) — Non-negotiable architectural invariants and verification gates
 - `arduino-router` crate — [GitHub (`manchoz/arduino-router-rs`)](https://github.com/manchoz/arduino-router-rs) · [crates.io](https://crates.io/crates/arduino-router) · [docs.rs](https://docs.rs/arduino-router)
 

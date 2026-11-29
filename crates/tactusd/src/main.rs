@@ -8,6 +8,7 @@
 //!   enumeration/hotplug (`udev` netlink), exclusive RawMIDI open/close lifecycle, atomic
 //!   `/var/lib/tactus/config.toml` persistence, `axum` HTTP/WS UI, and optional `mcu` bridge RPC.
 
+mod audio;
 mod clock;
 mod config_store;
 mod control;
@@ -22,9 +23,12 @@ mod web;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use rtrb::RingBuffer;
 
+use crate::audio::AudioSyncController;
 use crate::config_store::{load_config, resolve_config_path, CONFIG_ENV_VAR, DEFAULT_CONFIG_PATH};
 use crate::control::{run_control_plane, ControlPlaneArgs};
 use crate::log::{log_error, log_info, log_warn};
@@ -33,6 +37,7 @@ use crate::rt::{create_rt_wake_pair, spawn_rt_thread, RT_PREFERRED_CORE, RT_SCHE
 
 const RING_CAPACITY: usize = 64;
 const FD_RET_RING_CAPACITY: usize = 256;
+const AUDIO_EV_RING_CAPACITY: usize = 256;
 
 enum CliAction {
     Run { config_override: Option<PathBuf> },
@@ -178,6 +183,10 @@ fn main() -> ExitCode {
     let (rt_cmd_tx, cmd_rx) = RingBuffer::new(RING_CAPACITY);
     let (tel_tx, tel_rx) = RingBuffer::new(RING_CAPACITY);
     let (fd_ret_tx, fd_ret_rx) = RingBuffer::new(FD_RET_RING_CAPACITY);
+    let (audio_ev_tx, audio_ev_rx) = RingBuffer::new(AUDIO_EV_RING_CAPACITY);
+    let audio_enabled = Arc::new(AtomicBool::new(config.audio_sync.enabled));
+    let audio_ctrl =
+        AudioSyncController::spawn(&config.audio_sync, Arc::clone(&audio_enabled), audio_ev_rx);
     let (wake_tx, wake_rx) = match create_rt_wake_pair() {
         Ok(pair) => pair,
         Err(err) => {
@@ -201,6 +210,8 @@ fn main() -> ExitCode {
             fd_ret_tx,
             wake_rx,
             rt_notify_tx,
+            audio_ev_tx: Some(audio_ev_tx),
+            audio_enabled: Some(audio_enabled),
         },
     ) {
         Ok(res) => res,
@@ -228,6 +239,7 @@ fn main() -> ExitCode {
         config,
         config_path,
         backend: default_midi_backend(),
+        audio_ctrl,
         rt_cmd_tx,
         tel_rx,
         fd_ret_rx,

@@ -15,10 +15,10 @@ pub mod telemetry;
 
 pub use command::{Direction, EngineCommand, RtCommand};
 pub use config::{
-    normalize_output_matches, ConfigError, McuBridgeConfig, MidiConfig, SyncConfig, TactusConfig,
-    WebConfig, MAX_MIDI_OUTPUTS,
+    is_valid_audio_ppqn, normalize_output_matches, AudioSyncConfig, ConfigError, McuBridgeConfig,
+    MidiConfig, SyncConfig, TactusConfig, WebConfig, MAX_MIDI_OUTPUTS,
 };
-pub use state::{AppState, MidiPortInfo};
+pub use state::{AppState, AudioSyncStatus, MidiPortInfo};
 pub use telemetry::{LockState, TelemetrySnapshot};
 
 #[cfg(test)]
@@ -350,6 +350,7 @@ midi_offset_ms = -3.5
             selected_midi_outputs: vec!["hw:1,0,0".to_string(), "hw:2,0,0".to_string()],
             midi_input_match: "OP-XY".to_string(),
             midi_output_matches: vec!["WIDI".to_string(), "OP-XY".to_string()],
+            audio_sync: AudioSyncStatus::default(),
         };
 
         let json = serde_json::to_string(&state).expect("state serialize");
@@ -369,5 +370,81 @@ midi_offset_ms = -3.5
         assert!(legacy_back.midi_output_matches.is_empty());
         assert!(legacy_back.selected_midi_outputs.is_empty());
         assert_eq!(legacy_back.selected_midi_input, state.selected_midi_input);
+        assert_eq!(legacy_back.audio_sync, AudioSyncStatus::default());
+    }
+
+    #[test]
+    fn audio_sync_config_validation_and_toml_round_trip() {
+        let mut cfg = TactusConfig::default();
+        assert_eq!(cfg.validate(), Ok(()));
+
+        for ppqn in [1u8, 2, 4, 24] {
+            cfg.audio_sync.ppqn = ppqn;
+            assert_eq!(cfg.validate(), Ok(()));
+        }
+        cfg.audio_sync.ppqn = 8;
+        assert_eq!(cfg.validate().unwrap_err().field, "audio_sync.ppqn");
+        cfg.audio_sync.ppqn = 4;
+
+        cfg.audio_sync.pulse_width_ms = 0;
+        assert_eq!(
+            cfg.validate().unwrap_err().field,
+            "audio_sync.pulse_width_ms"
+        );
+        cfg.audio_sync.pulse_width_ms = 21;
+        assert_eq!(
+            cfg.validate().unwrap_err().field,
+            "audio_sync.pulse_width_ms"
+        );
+        cfg.audio_sync.pulse_width_ms = 10;
+
+        cfg.audio_sync.offset_ms = 50.5;
+        assert_eq!(cfg.validate().unwrap_err().field, "audio_sync.offset_ms");
+        cfg.audio_sync.offset_ms = f32::NAN;
+        assert_eq!(cfg.validate().unwrap_err().field, "audio_sync.offset_ms");
+        cfg.audio_sync.offset_ms = -2.5;
+
+        cfg.audio_sync.unoq_gain_db = 7;
+        assert_eq!(cfg.validate().unwrap_err().field, "audio_sync.unoq_gain_db");
+        cfg.audio_sync.unoq_gain_db = 6;
+        assert_eq!(cfg.validate(), Ok(()));
+
+        let toml_str = r#"
+[audio_sync]
+enabled = true
+card_match = "ArduinoImolaHPH"
+ppqn = 24
+pulse_width_ms = 4
+bipolar = true
+reset_on_stop = true
+offset_ms = -1.5
+unoq_gain_db = 6
+"#;
+        let parsed: TactusConfig = toml::from_str(toml_str).expect("audio_sync TOML should parse");
+        assert!(parsed.audio_sync.enabled);
+        assert_eq!(parsed.audio_sync.ppqn, 24);
+        assert_eq!(parsed.audio_sync.pulse_width_ms, 4);
+        assert!(parsed.audio_sync.bipolar);
+        assert!(parsed.audio_sync.reset_on_stop);
+        assert_eq!(parsed.audio_sync.offset_ms, -1.5);
+        assert_eq!(parsed.audio_sync.unoq_gain_db, 6);
+        assert_eq!(parsed.validate(), Ok(()));
+    }
+
+    #[test]
+    fn audio_sync_commands_round_trip_and_reject_rt_conversion() {
+        let cmds = [
+            EngineCommand::SetAudioSyncEnabled(true),
+            EngineCommand::SetAudioSyncPpqn(24),
+            EngineCommand::SetAudioSyncBipolar(true),
+            EngineCommand::SetAudioSyncResetOnStop(true),
+            EngineCommand::SetAudioSyncOffsetMs(-3.5),
+        ];
+        for cmd in &cmds {
+            assert_eq!(RtCommand::try_from(cmd), Err(()));
+            let json = serde_json::to_string(cmd).expect("audio cmd serialize");
+            let back: EngineCommand = serde_json::from_str(&json).expect("audio cmd deserialize");
+            assert_eq!(&back, cmd);
+        }
     }
 }

@@ -7,7 +7,8 @@
 //! async reaper through `FdReturnOutbox` so `close()` never executes on the RT thread.
 
 use std::io;
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 use rtrb::{Consumer, Producer};
@@ -15,6 +16,7 @@ use tactus_link_sys::{AblLink, SessionState};
 use tactus_protocol::{Direction, RtCommand, SyncConfig, TelemetrySnapshot};
 use tactus_sync_core::{LinkSession, MidiEvent, MidiOutputBatch, SyncEngine};
 
+use crate::audio::{AudioSyncEvent, AudioSyncEventKind};
 use crate::midi::MidiFdSet;
 use crate::rt_os::{create_wake_pair, harden_current_thread, RtHardeningReport, WakeReceiver};
 
@@ -62,6 +64,10 @@ pub struct RtLoopChannels {
     pub wake_rx: WakeReceiver,
     /// Wakeup sender signaled when RT pushes telemetry or returned FDs.
     pub rt_notify_tx: WakeSender,
+    /// Optional non-blocking SPSC producer feeding `rt-audio` CV pulse events.
+    pub audio_ev_tx: Option<Producer<AudioSyncEvent>>,
+    /// Lock-free flag gating whether `rt-sync` pushes events to `audio_ev_tx`.
+    pub audio_enabled: Option<Arc<AtomicBool>>,
 }
 
 /// Production [`LinkSession`] backed by pre-allocated `abl_link` `SessionState`.
@@ -372,6 +378,22 @@ fn run_rt_loop_with_timer<D: RtLinkDriver>(
     let init_snap = engine.snapshot();
     driver.commit_if_dirty();
     write_midi_batch(&mut active_fds, &init_poll.midi_out, false, &mut fd_outbox);
+    #[cfg(target_os = "linux")]
+    emit_audio_batch(
+        &mut ch.audio_ev_tx,
+        ch.audio_enabled.as_deref(),
+        &init_poll.midi_out,
+        &init_snap,
+        |ts| bridge.raw_to_mono_ns(ts),
+    );
+    #[cfg(not(target_os = "linux"))]
+    emit_audio_batch(
+        &mut ch.audio_ev_tx,
+        ch.audio_enabled.as_deref(),
+        &init_poll.midi_out,
+        &init_snap,
+        |ts| ts,
+    );
     if ch.tel_tx.push(init_snap).is_ok() {
         prev_snap = init_snap;
         tel_initialized = true;
@@ -493,6 +515,10 @@ fn run_rt_loop_with_timer<D: RtLinkDriver>(
                             engine,
                             session,
                             &mut fd_outbox,
+                            &mut ch.audio_ev_tx,
+                            ch.audio_enabled.as_deref(),
+                            #[cfg(target_os = "linux")]
+                            &bridge,
                         );
                     }
                     if detach_err.is_none()
@@ -531,6 +557,23 @@ fn run_rt_loop_with_timer<D: RtLinkDriver>(
                                 && engine.config().direction == Direction::MidiToLink);
                         let batch = engine.apply_command(cmd, now_raw_ns, session);
                         write_midi_batch(&mut active_fds, &batch, exclude_input, &mut fd_outbox);
+                        let cmd_snap = engine.snapshot();
+                        #[cfg(target_os = "linux")]
+                        emit_audio_batch(
+                            &mut ch.audio_ev_tx,
+                            ch.audio_enabled.as_deref(),
+                            &batch,
+                            &cmd_snap,
+                            |ts| bridge.raw_to_mono_ns(ts),
+                        );
+                        #[cfg(not(target_os = "linux"))]
+                        emit_audio_batch(
+                            &mut ch.audio_ev_tx,
+                            ch.audio_enabled.as_deref(),
+                            &batch,
+                            &cmd_snap,
+                            |ts| ts,
+                        );
                     }
                     RtMessage::AttachMidi(new_fds) => {
                         if !active_fds.is_empty() {
@@ -565,6 +608,23 @@ fn run_rt_loop_with_timer<D: RtLinkDriver>(
                 let poll_res = engine.poll(now_raw_ns, session);
                 next_engine_deadline = poll_res.next_deadline_ns;
                 write_midi_batch(&mut active_fds, &poll_res.midi_out, false, &mut fd_outbox);
+                let poll_snap = engine.snapshot();
+                #[cfg(target_os = "linux")]
+                emit_audio_batch(
+                    &mut ch.audio_ev_tx,
+                    ch.audio_enabled.as_deref(),
+                    &poll_res.midi_out,
+                    &poll_snap,
+                    |ts| bridge.raw_to_mono_ns(ts),
+                );
+                #[cfg(not(target_os = "linux"))]
+                emit_audio_batch(
+                    &mut ch.audio_ev_tx,
+                    ch.audio_enabled.as_deref(),
+                    &poll_res.midi_out,
+                    &poll_snap,
+                    |ts| ts,
+                );
             }
         }
 
@@ -607,6 +667,9 @@ fn read_midi_input<S: LinkSession>(
     engine: &mut SyncEngine,
     session: &mut S,
     fd_outbox: &mut FdReturnOutbox<'_>,
+    audio_ev_tx: &mut Option<Producer<AudioSyncEvent>>,
+    audio_enabled: Option<&AtomicBool>,
+    #[cfg(target_os = "linux")] bridge: &crate::clock::ClockBridge,
 ) -> Option<i32> {
     let in_fd = active_fds.in_fd;
     if in_fd < 0 {
@@ -620,6 +683,12 @@ fn read_midi_input<S: LinkSession>(
             for &byte in &buf[..n as usize] {
                 if let Some(ev) = MidiEvent::from_byte(byte) {
                     let relay = engine.on_midi_event(ev, now_raw_ns, session);
+                    let snap = engine.snapshot();
+                    #[cfg(target_os = "linux")]
+                    let mono_ns = bridge.raw_to_mono_ns(now_raw_ns);
+                    #[cfg(not(target_os = "linux"))]
+                    let mono_ns = now_raw_ns;
+                    emit_audio_single(audio_ev_tx, audio_enabled, ev, mono_ns, &snap);
                     if !relay.is_empty() {
                         write_midi_batch(active_fds, &relay, true, fd_outbox);
                     }
@@ -640,6 +709,63 @@ fn read_midi_input<S: LinkSession>(
         return Some(err);
     }
     None
+}
+
+fn audio_kind_from_midi(ev: MidiEvent) -> AudioSyncEventKind {
+    match ev {
+        MidiEvent::Clock => AudioSyncEventKind::Clock,
+        MidiEvent::Start => AudioSyncEventKind::Start,
+        MidiEvent::Continue => AudioSyncEventKind::Continue,
+        MidiEvent::Stop => AudioSyncEventKind::Stop,
+    }
+}
+
+fn emit_audio_single(
+    audio_ev_tx: &mut Option<Producer<AudioSyncEvent>>,
+    audio_enabled: Option<&AtomicBool>,
+    ev: MidiEvent,
+    monotonic_ns: i64,
+    snap: &TelemetrySnapshot,
+) {
+    if !audio_enabled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return;
+    }
+    let Some(tx) = audio_ev_tx.as_mut() else {
+        return;
+    };
+    let bpm_centi = (snap.bpm_link.clamp(20.0, 999.0) * 100.0).round() as u32;
+    let _ = tx.push(AudioSyncEvent {
+        kind: audio_kind_from_midi(ev),
+        monotonic_ns,
+        playing: snap.is_playing,
+        start_stop_sync: snap.start_stop_sync,
+        bpm_centi,
+    });
+}
+
+fn emit_audio_batch<F: Fn(i64) -> i64>(
+    audio_ev_tx: &mut Option<Producer<AudioSyncEvent>>,
+    audio_enabled: Option<&AtomicBool>,
+    batch: &MidiOutputBatch,
+    snap: &TelemetrySnapshot,
+    raw_to_mono: F,
+) {
+    if batch.is_empty() || !audio_enabled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return;
+    }
+    let Some(tx) = audio_ev_tx.as_mut() else {
+        return;
+    };
+    let bpm_centi = (snap.bpm_link.clamp(20.0, 999.0) * 100.0).round() as u32;
+    for item in batch.as_slice() {
+        let _ = tx.push(AudioSyncEvent {
+            kind: audio_kind_from_midi(item.event),
+            monotonic_ns: raw_to_mono(item.timestamp_ns),
+            playing: snap.is_playing,
+            start_stop_sync: snap.start_stop_sync,
+            bpm_centi,
+        });
+    }
 }
 
 // Write outgoing MIDI real-time bytes across all attached output FDs (`MAX_MIDI_OUTPUTS = 8`).
@@ -995,6 +1121,8 @@ mod tests {
                     fd_ret_tx,
                     wake_rx,
                     rt_notify_tx,
+                    audio_ev_tx: None,
+                    audio_enabled: None,
                 },
             )
             .expect("rt loop");
@@ -1092,6 +1220,8 @@ mod tests {
                     fd_ret_tx,
                     wake_rx,
                     rt_notify_tx,
+                    audio_ev_tx: None,
+                    audio_enabled: None,
                 },
             )
             .expect("rt loop");
@@ -1262,6 +1392,8 @@ mod tests {
                     fd_ret_tx,
                     wake_rx,
                     rt_notify_tx,
+                    audio_ev_tx: None,
+                    audio_enabled: None,
                 },
             )
             .expect("rt loop");
@@ -1368,6 +1500,8 @@ mod tests {
                     fd_ret_tx,
                     wake_rx,
                     rt_notify_tx,
+                    audio_ev_tx: None,
+                    audio_enabled: None,
                 },
             )
             .expect("rt loop");
@@ -1499,6 +1633,8 @@ mod tests {
                     fd_ret_tx,
                     wake_rx,
                     rt_notify_tx,
+                    audio_ev_tx: None,
+                    audio_enabled: None,
                 },
             )
             .expect("rt loop");

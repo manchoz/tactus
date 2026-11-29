@@ -63,6 +63,8 @@ pub struct TactusConfig {
     pub sync: SyncConfig,
     /// ALSA MIDI port matching configuration (`[midi]`).
     pub midi: MidiConfig,
+    /// Optional ALSA audio CV clock/reset output configuration (`[audio_sync]`).
+    pub audio_sync: AudioSyncConfig,
     /// Embedded Web UI HTTP/WebSocket server configuration (`[web]`).
     pub web: WebConfig,
     /// Optional STM32U585 Zephyr RPC bridge configuration (`[mcu_bridge]`).
@@ -72,7 +74,82 @@ pub struct TactusConfig {
 impl TactusConfig {
     /// Validate all configuration fields against `SPEC.md` bounds.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.sync.validate()
+        self.sync.validate()?;
+        self.audio_sync.validate()
+    }
+}
+
+/// Return whether `ppqn` is one of the supported audio CV clock divisions (`1`, `2`, `4`, `24`).
+#[must_use]
+pub const fn is_valid_audio_ppqn(ppqn: u8) -> bool {
+    matches!(ppqn, 1 | 2 | 4 | 24)
+}
+
+/// Optional ALSA audio CV clock + reset output parameters (`[audio_sync]` section).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSyncConfig {
+    /// Enable continuous stereo PCM CV clock/reset output (default `false`).
+    pub enabled: bool,
+    /// ALSA card ID/name substring or exact match (default `"ArduinoImolaHPH"`).
+    pub card_match: String,
+    /// Clock pulse division in pulses per quarter note (`1`, `2`, `4`, or `24`; default `4`).
+    pub ppqn: u8,
+    /// Target pulse width in milliseconds (`1..=20`; auto-clamped `< 50%` period; default `10`).
+    pub pulse_width_ms: u8,
+    /// Emit bipolar rail-to-rail pulses (`-FS -> +FS`) instead of unipolar (`0 -> +FS`).
+    pub bipolar: bool,
+    /// Also emit a Reset pulse on the Right channel when transport stops.
+    pub reset_on_stop: bool,
+    /// Signed CV latency compensation in milliseconds (`-50.0..=50.0`; default `0.0`).
+    pub offset_ms: f32,
+    /// UNO Q `PM4125` headphone digital boost above `0 dB` (`0..=6` dB; default `6`).
+    pub unoq_gain_db: u8,
+}
+
+impl Default for AudioSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            card_match: "ArduinoImolaHPH".to_string(),
+            ppqn: 4,
+            pulse_width_ms: 10,
+            bipolar: false,
+            reset_on_stop: false,
+            offset_ms: 0.0,
+            unoq_gain_db: 6,
+        }
+    }
+}
+
+impl AudioSyncConfig {
+    /// Validate `[audio_sync]` parameters.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !is_valid_audio_ppqn(self.ppqn) {
+            return Err(ConfigError::new(
+                "audio_sync.ppqn",
+                "must be one of 1, 2, 4, or 24",
+            ));
+        }
+        if !(1..=20).contains(&self.pulse_width_ms) {
+            return Err(ConfigError::new(
+                "audio_sync.pulse_width_ms",
+                "must be within 1..=20 ms",
+            ));
+        }
+        if !self.offset_ms.is_finite() || !(-50.0..=50.0).contains(&self.offset_ms) {
+            return Err(ConfigError::new(
+                "audio_sync.offset_ms",
+                "must be finite and within -50.0..=50.0 ms",
+            ));
+        }
+        if self.unoq_gain_db > 6 {
+            return Err(ConfigError::new(
+                "audio_sync.unoq_gain_db",
+                "must be within 0..=6 dB",
+            ));
+        }
+        Ok(())
     }
 }
 
