@@ -73,12 +73,6 @@
   let lastMessageAt = 0;
   let latestState = null;
 
-  let isDraggingOffset = false;
-  let offsetSettleTimer = null;
-  let lastOffsetSentAt = 0;
-  let isDraggingCvOffset = false;
-  let cvOffsetSettleTimer = null;
-  let lastCvOffsetSentAt = 0;
   let lastRenderedBeats = 0;
   let lastActiveBeatIdx = -1;
   let phaseRafId = null;
@@ -859,11 +853,7 @@
     els.roundBpmBlock.classList.toggle("hidden", isLinkToMidi);
     els.roundBpmToggle.setAttribute("aria-checked", String(Boolean(t.round_bpm)));
 
-    if (!isDraggingOffset) {
-      const snapped = snapHalfMs(t.midi_offset_ms || 0);
-      els.offsetSlider.value = String(snapped);
-      els.offsetReadout.textContent = formatSignedMs(snapped);
-    }
+    midiOffsetCtl.sync(t.midi_offset_ms || 0);
 
     const qRounded = Math.round(t.quantum * 10) / 10;
     let standardMatch = false;
@@ -907,71 +897,98 @@
       btn.classList.toggle("active", (btn.dataset.cvBipolar === "true") === isBipolar);
     }
     els.cvResetStopToggle.setAttribute("aria-checked", String(Boolean(cv.reset_on_stop)));
-
-    if (!isDraggingCvOffset) {
-      const snapped = snapHalfMs(cv.offset_ms || 0);
-      els.cvOffsetSlider.value = String(snapped);
-      els.cvOffsetReadout.textContent = formatSignedMs(snapped);
-    }
+    cvOffsetCtl.sync(cv.offset_ms || 0);
   }
 
-  function applyCvOffsetValue(rawValue, forceSend) {
-    const snapped = snapHalfMs(Number(rawValue));
-    els.cvOffsetSlider.value = String(snapped);
-    els.cvOffsetReadout.textContent = formatSignedMs(snapped);
-    const now = Date.now();
-    if (forceSend || now - lastCvOffsetSentAt >= OFFSET_THROTTLE_MS) {
-      lastCvOffsetSentAt = now;
-      sendCommand({ set_audio_sync_offset_ms: snapped });
+  function bindOffsetControl({ slider, readout, reset, minus, plus, send }) {
+    let isDragging = false;
+    let settleTimer = null;
+    let lastSentAt = 0;
+
+    function apply(rawValue, forceSend) {
+      const snapped = snapHalfMs(Number(rawValue));
+      slider.value = String(snapped);
+      readout.textContent = formatSignedMs(snapped);
+      const now = Date.now();
+      if (forceSend || now - lastSentAt >= OFFSET_THROTTLE_MS) {
+        lastSentAt = now;
+        send(snapped);
+      }
     }
+
+    function beginDrag() {
+      isDragging = true;
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+    }
+
+    function endDrag() {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+      }
+      settleTimer = setTimeout(() => {
+        isDragging = false;
+        settleTimer = null;
+      }, DRAG_SETTLE_MS);
+    }
+
+    slider.addEventListener("pointerdown", beginDrag);
+    slider.addEventListener("touchstart", beginDrag, { passive: true });
+    slider.addEventListener("pointerup", endDrag);
+    slider.addEventListener("pointercancel", endDrag);
+    slider.addEventListener("touchend", endDrag);
+    slider.addEventListener("input", (event) => {
+      apply(event.target.value, false);
+    });
+    slider.addEventListener("change", (event) => {
+      apply(event.target.value, true);
+      endDrag();
+    });
+    reset.addEventListener("click", () => {
+      isDragging = false;
+      apply(0, true);
+    });
+    minus.addEventListener("click", () => {
+      beginDrag();
+      apply(Number(slider.value) - 0.5, true);
+      endDrag();
+    });
+    plus.addEventListener("click", () => {
+      beginDrag();
+      apply(Number(slider.value) + 0.5, true);
+      endDrag();
+    });
+
+    return {
+      sync(value) {
+        if (!isDragging) {
+          const snapped = snapHalfMs(value);
+          slider.value = String(snapped);
+          readout.textContent = formatSignedMs(snapped);
+        }
+      },
+    };
   }
 
-  function beginCvOffsetDrag() {
-    isDraggingCvOffset = true;
-    if (cvOffsetSettleTimer !== null) {
-      clearTimeout(cvOffsetSettleTimer);
-      cvOffsetSettleTimer = null;
-    }
-  }
+  const midiOffsetCtl = bindOffsetControl({
+    slider: els.offsetSlider,
+    readout: els.offsetReadout,
+    reset: els.offsetReset,
+    minus: els.offsetMinus,
+    plus: els.offsetPlus,
+    send: (val) => sendCommand({ set_offset_ms: val }),
+  });
 
-  function endCvOffsetDrag() {
-    if (cvOffsetSettleTimer !== null) {
-      clearTimeout(cvOffsetSettleTimer);
-    }
-    cvOffsetSettleTimer = setTimeout(() => {
-      isDraggingCvOffset = false;
-      cvOffsetSettleTimer = null;
-    }, DRAG_SETTLE_MS);
-  }
-
-  function applyOffsetValue(rawValue, forceSend) {
-    const snapped = snapHalfMs(Number(rawValue));
-    els.offsetSlider.value = String(snapped);
-    els.offsetReadout.textContent = formatSignedMs(snapped);
-    const now = Date.now();
-    if (forceSend || now - lastOffsetSentAt >= OFFSET_THROTTLE_MS) {
-      lastOffsetSentAt = now;
-      sendCommand({ set_offset_ms: snapped });
-    }
-  }
-
-  function beginOffsetDrag() {
-    isDraggingOffset = true;
-    if (offsetSettleTimer !== null) {
-      clearTimeout(offsetSettleTimer);
-      offsetSettleTimer = null;
-    }
-  }
-
-  function endOffsetDrag() {
-    if (offsetSettleTimer !== null) {
-      clearTimeout(offsetSettleTimer);
-    }
-    offsetSettleTimer = setTimeout(() => {
-      isDraggingOffset = false;
-      offsetSettleTimer = null;
-    }, DRAG_SETTLE_MS);
-  }
+  const cvOffsetCtl = bindOffsetControl({
+    slider: els.cvOffsetSlider,
+    readout: els.cvOffsetReadout,
+    reset: els.cvOffsetReset,
+    minus: els.cvOffsetMinus,
+    plus: els.cvOffsetPlus,
+    send: (val) => sendCommand({ set_audio_sync_offset_ms: val }),
+  });
 
   // Event bindings
   for (const btn of els.dirButtons) {
@@ -1064,38 +1081,6 @@
     els.bpmBtn.classList.remove("hidden");
   });
 
-  els.offsetSlider.addEventListener("pointerdown", beginOffsetDrag);
-  els.offsetSlider.addEventListener("touchstart", beginOffsetDrag, { passive: true });
-  els.offsetSlider.addEventListener("pointerup", endOffsetDrag);
-  els.offsetSlider.addEventListener("pointercancel", endOffsetDrag);
-  els.offsetSlider.addEventListener("touchend", endOffsetDrag);
-  els.offsetSlider.addEventListener("input", (event) => {
-    applyOffsetValue(event.target.value, false);
-  });
-  els.offsetSlider.addEventListener("change", (event) => {
-    applyOffsetValue(event.target.value, true);
-    endOffsetDrag();
-  });
-
-  els.offsetReset.addEventListener("click", () => {
-    isDraggingOffset = false;
-    applyOffsetValue(0, true);
-  });
-
-  els.offsetMinus.addEventListener("click", () => {
-    beginOffsetDrag();
-    const base = Number(els.offsetSlider.value);
-    applyOffsetValue(base - 0.5, true);
-    endOffsetDrag();
-  });
-
-  els.offsetPlus.addEventListener("click", () => {
-    beginOffsetDrag();
-    const base = Number(els.offsetSlider.value);
-    applyOffsetValue(base + 0.5, true);
-    endOffsetDrag();
-  });
-
   for (const btn of els.quantumButtons) {
     btn.addEventListener("click", () => {
       const quantum = Number(btn.dataset.quantum);
@@ -1140,38 +1125,6 @@
     if (sendCommand({ set_audio_sync_reset_on_stop: next })) {
       els.cvResetStopToggle.setAttribute("aria-checked", String(next));
     }
-  });
-
-  els.cvOffsetSlider.addEventListener("pointerdown", beginCvOffsetDrag);
-  els.cvOffsetSlider.addEventListener("touchstart", beginCvOffsetDrag, { passive: true });
-  els.cvOffsetSlider.addEventListener("pointerup", endCvOffsetDrag);
-  els.cvOffsetSlider.addEventListener("pointercancel", endCvOffsetDrag);
-  els.cvOffsetSlider.addEventListener("touchend", endCvOffsetDrag);
-  els.cvOffsetSlider.addEventListener("input", (event) => {
-    applyCvOffsetValue(event.target.value, false);
-  });
-  els.cvOffsetSlider.addEventListener("change", (event) => {
-    applyCvOffsetValue(event.target.value, true);
-    endCvOffsetDrag();
-  });
-
-  els.cvOffsetReset.addEventListener("click", () => {
-    isDraggingCvOffset = false;
-    applyCvOffsetValue(0, true);
-  });
-
-  els.cvOffsetMinus.addEventListener("click", () => {
-    beginCvOffsetDrag();
-    const base = Number(els.cvOffsetSlider.value);
-    applyCvOffsetValue(base - 0.5, true);
-    endCvOffsetDrag();
-  });
-
-  els.cvOffsetPlus.addEventListener("click", () => {
-    beginCvOffsetDrag();
-    const base = Number(els.cvOffsetSlider.value);
-    applyCvOffsetValue(base + 0.5, true);
-    endCvOffsetDrag();
   });
 
   // Page Visibility / iOS Lock-Unlock / Network Resume silent recovery

@@ -6,8 +6,6 @@
 
 #![allow(dead_code)]
 
-use std::mem::size_of;
-
 #[cfg(target_os = "linux")]
 use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
@@ -17,51 +15,14 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 #[cfg(target_os = "linux")]
 use crate::log::{log_info, log_warn};
-use crate::midi::rawmidi_uapi::cstr_bytes_to_string;
+use crate::midi::rawmidi_uapi::{cstr_bytes_to_string, io_none, ior, iow, iowr};
 #[cfg(target_os = "linux")]
 use crate::midi::rawmidi_uapi::{SndCtlCardInfo, SNDRV_CTL_IOCTL_CARD_INFO};
-
-const IOC_NRBITS: u32 = 8;
-const IOC_TYPEBITS: u32 = 8;
-const IOC_SIZEBITS: u32 = 14;
-
-const IOC_NRSHIFT: u32 = 0;
-const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
-const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
-const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
-
-const IOC_NONE: u32 = 0;
-const IOC_WRITE: u32 = 1;
-const IOC_READ: u32 = 2;
-
-const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
-    (dir << IOC_DIRSHIFT)
-        | ((ty as u32) << IOC_TYPESHIFT)
-        | ((nr as u32) << IOC_NRSHIFT)
-        | ((size as u32) << IOC_SIZESHIFT)
-}
-
-const fn io_none(ty: u8, nr: u8) -> u32 {
-    ioc(IOC_NONE, ty, nr, 0)
-}
-
-const fn ior<T>(ty: u8, nr: u8) -> u32 {
-    ioc(IOC_READ, ty, nr, size_of::<T>())
-}
-
-const fn iow<T>(ty: u8, nr: u8) -> u32 {
-    ioc(IOC_WRITE, ty, nr, size_of::<T>())
-}
-
-const fn iowr<T>(ty: u8, nr: u8) -> u32 {
-    ioc(IOC_READ | IOC_WRITE, ty, nr, size_of::<T>())
-}
 
 pub const SNDRV_PCM_IOCTL_HW_PARAMS: u32 = iowr::<SndPcmHwParams>(b'A', 0x11);
 pub const SNDRV_PCM_IOCTL_SW_PARAMS: u32 = iowr::<SndPcmSwParams>(b'A', 0x13);
 pub const SNDRV_PCM_IOCTL_DELAY: u32 = ior::<libc::c_long>(b'A', 0x21);
 pub const SNDRV_PCM_IOCTL_PREPARE: u32 = io_none(b'A', 0x40);
-pub const SNDRV_PCM_IOCTL_START: u32 = io_none(b'A', 0x42);
 pub const SNDRV_PCM_IOCTL_DROP: u32 = io_none(b'A', 0x43);
 pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = iow::<SndXferi>(b'A', 0x50);
 
@@ -684,7 +645,6 @@ mod tests {
         assert_eq!(offset_of!(SndCtlElemValue, value), 72);
         assert_eq!(SNDRV_CTL_IOCTL_ELEM_INFO, 0xc110_5511);
         assert_eq!(SNDRV_PCM_IOCTL_PREPARE, 0x4140);
-        assert_eq!(SNDRV_PCM_IOCTL_START, 0x4142);
         assert_eq!(SNDRV_PCM_IOCTL_DROP, 0x4143);
 
         #[cfg(target_pointer_width = "64")]

@@ -29,6 +29,13 @@ pub const AUDIO_SCHED_FIFO_PRIO: i32 = 70;
 #[cfg(target_os = "linux")]
 const CARD_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, Default)]
+struct AudioWorkerState {
+    active: bool,
+    attached_card: Option<String>,
+    error: Option<String>,
+}
+
 struct SharedAudioState {
     enabled: AtomicBool,
     ppqn: AtomicU8,
@@ -36,27 +43,16 @@ struct SharedAudioState {
     bipolar: AtomicBool,
     reset_on_stop: AtomicBool,
     offset_tenths: AtomicI32,
-    unoq_gain_db: AtomicU8,
     shutdown: AtomicBool,
-    card_match: Mutex<String>,
-    status: Mutex<AudioSyncStatus>,
+    card_match: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unoq_gain_db: u8,
+    worker_state: Mutex<AudioWorkerState>,
     wake_cv: Condvar,
 }
 
 impl SharedAudioState {
     fn from_config(cfg: &AudioSyncConfig, enabled_flag: Arc<AtomicBool>) -> Self {
-        let initial_status = AudioSyncStatus {
-            enabled: cfg.enabled,
-            active: false,
-            card_match: cfg.card_match.clone(),
-            attached_card: None,
-            ppqn: cfg.ppqn,
-            pulse_width_ms: cfg.pulse_width_ms,
-            bipolar: cfg.bipolar,
-            reset_on_stop: cfg.reset_on_stop,
-            offset_ms: cfg.offset_ms,
-            error: None,
-        };
         enabled_flag.store(cfg.enabled, Ordering::Release);
         Self {
             enabled: AtomicBool::new(cfg.enabled),
@@ -65,10 +61,10 @@ impl SharedAudioState {
             bipolar: AtomicBool::new(cfg.bipolar),
             reset_on_stop: AtomicBool::new(cfg.reset_on_stop),
             offset_tenths: AtomicI32::new((cfg.offset_ms * 10.0).round() as i32),
-            unoq_gain_db: AtomicU8::new(cfg.unoq_gain_db),
             shutdown: AtomicBool::new(false),
-            card_match: Mutex::new(cfg.card_match.clone()),
-            status: Mutex::new(initial_status),
+            card_match: cfg.card_match.clone(),
+            unoq_gain_db: cfg.unoq_gain_db,
+            worker_state: Mutex::new(AudioWorkerState::default()),
             wake_cv: Condvar::new(),
         }
     }
@@ -86,18 +82,9 @@ impl SharedAudioState {
     }
 
     fn update_status(&self, active: bool, attached_card: Option<String>, error: Option<String>) {
-        if let Ok(mut st) = self.status.lock() {
-            st.enabled = self.enabled.load(Ordering::Acquire);
+        if let Ok(mut st) = self.worker_state.lock() {
             st.active = active;
-            if let Ok(cm) = self.card_match.lock() {
-                st.card_match.clone_from(&cm);
-            }
             st.attached_card = attached_card;
-            st.ppqn = self.ppqn.load(Ordering::Acquire);
-            st.pulse_width_ms = self.pulse_width_ms.load(Ordering::Acquire);
-            st.bipolar = self.bipolar.load(Ordering::Acquire);
-            st.reset_on_stop = self.reset_on_stop.load(Ordering::Acquire);
-            st.offset_ms = (self.offset_tenths.load(Ordering::Acquire) as f32) / 10.0;
             st.error = error;
         }
     }
@@ -149,12 +136,6 @@ impl AudioSyncController {
         self.shared
             .offset_tenths
             .store((cfg.offset_ms * 10.0).round() as i32, Ordering::Release);
-        self.shared
-            .unoq_gain_db
-            .store(cfg.unoq_gain_db, Ordering::Release);
-        if let Ok(mut cm) = self.shared.card_match.lock() {
-            cm.clone_from(&cfg.card_match);
-        }
         self.rt_enabled_flag.store(cfg.enabled, Ordering::Release);
         self.shared.enabled.store(cfg.enabled, Ordering::Release);
         self.shared.wake_cv.notify_all();
@@ -163,19 +144,24 @@ impl AudioSyncController {
     /// Snapshot current live audio sync status for `AppState`.
     #[must_use]
     pub fn status(&self) -> AudioSyncStatus {
-        let mut st = self
+        let ws = self
             .shared
-            .status
+            .worker_state
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        st.enabled = self.shared.enabled.load(Ordering::Acquire);
-        st.ppqn = self.shared.ppqn.load(Ordering::Acquire);
-        st.pulse_width_ms = self.shared.pulse_width_ms.load(Ordering::Acquire);
-        st.bipolar = self.shared.bipolar.load(Ordering::Acquire);
-        st.reset_on_stop = self.shared.reset_on_stop.load(Ordering::Acquire);
-        st.offset_ms = (self.shared.offset_tenths.load(Ordering::Acquire) as f32) / 10.0;
-        st
+        AudioSyncStatus {
+            enabled: self.shared.enabled.load(Ordering::Acquire),
+            active: ws.active,
+            card_match: self.shared.card_match.clone(),
+            attached_card: ws.attached_card,
+            ppqn: self.shared.ppqn.load(Ordering::Acquire),
+            pulse_width_ms: self.shared.pulse_width_ms.load(Ordering::Acquire),
+            bipolar: self.shared.bipolar.load(Ordering::Acquire),
+            reset_on_stop: self.shared.reset_on_stop.load(Ordering::Acquire),
+            offset_ms: (self.shared.offset_tenths.load(Ordering::Acquire) as f32) / 10.0,
+            error: ws.error,
+        }
     }
 
     /// Signal shutdown and join the `rt-audio` worker thread.
@@ -207,7 +193,7 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
             shared.update_status(false, None, None);
             synth.reset();
             while ev_rx.pop().is_ok() {}
-            if let Ok(guard) = shared.status.lock() {
+            if let Ok(guard) = shared.worker_state.lock() {
                 drop(shared.wake_cv.wait_while(guard, |_| {
                     !shared.enabled.load(Ordering::Acquire)
                         && !shared.shutdown.load(Ordering::Acquire)
@@ -224,7 +210,7 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
                 None,
                 Some("Audio CV sync requires Linux ALSA".to_string()),
             );
-            if let Ok(guard) = shared.status.lock() {
+            if let Ok(guard) = shared.worker_state.lock() {
                 drop(shared.wake_cv.wait_while(guard, |_| {
                     shared.enabled.load(Ordering::Acquire)
                         && !shared.shutdown.load(Ordering::Acquire)
@@ -234,13 +220,9 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
 
         #[cfg(target_os = "linux")]
         {
-            let card_match = shared
-                .card_match
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| "ArduinoImolaHPH".to_string());
+            let card_match = shared.card_match.as_str();
 
-            let card = match find_pcm_card(&card_match) {
+            let card = match find_pcm_card(card_match) {
                 Ok(Some(c)) => c,
                 Ok(None) => {
                     while ev_rx.pop().is_ok() {}
@@ -249,14 +231,14 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
                         None,
                         Some(format!("Waiting for ALSA card `{card_match}`")),
                     );
-                    if let Ok(guard) = shared.status.lock() {
+                    if let Ok(guard) = shared.worker_state.lock() {
                         let _ = shared.wake_cv.wait_timeout(guard, CARD_RETRY_INTERVAL);
                     }
                     continue;
                 }
                 Err(err) => {
                     shared.update_status(false, None, Some(format!("ALSA scan error: {err}")));
-                    if let Ok(guard) = shared.status.lock() {
+                    if let Ok(guard) = shared.worker_state.lock() {
                         let _ = shared.wake_cv.wait_timeout(guard, CARD_RETRY_INTERVAL);
                     }
                     continue;
@@ -264,8 +246,7 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
             };
 
             if card.card_id.contains("ArduinoImola") || card.card_name.contains("Arduino-Imola") {
-                let gain_db = shared.unoq_gain_db.load(Ordering::Acquire);
-                if let Err(err) = configure_unoq_hph_mixer(card.card_index, gain_db) {
+                if let Err(err) = configure_unoq_hph_mixer(card.card_index, shared.unoq_gain_db) {
                     log_warn!("failed to configure ArduinoImolaHPH mixer: {err}");
                 }
             }
@@ -274,7 +255,7 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
                 Ok(p) => p,
                 Err(err) => {
                     shared.update_status(false, None, Some(format!("ALSA open failed: {err}")));
-                    if let Ok(guard) = shared.status.lock() {
+                    if let Ok(guard) = shared.worker_state.lock() {
                         let _ = shared.wake_cv.wait_timeout(guard, CARD_RETRY_INTERVAL);
                     }
                     continue;
@@ -323,7 +304,11 @@ fn run_audio_worker(shared: Arc<SharedAudioState>, mut ev_rx: Consumer<AudioSync
                     let raw = err.raw_os_error().unwrap_or(0);
                     if raw == libc::EPIPE {
                         log_warn!("rt-audio PCM underrun (EPIPE); recovering");
-                        let _ = pcm.prepare();
+                        if pcm.prepare().is_ok() {
+                            let idle_val: i16 = if cfg.bipolar { -32_767 } else { 0 };
+                            buf.fill(idle_val);
+                            let _ = pcm.write_interleaved(&buf);
+                        }
                         continue;
                     }
                     if raw == libc::EINTR {

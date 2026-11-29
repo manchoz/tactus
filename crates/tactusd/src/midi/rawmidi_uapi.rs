@@ -25,6 +25,7 @@ const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
 const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
 const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
 
+const IOC_NONE: u32 = 0;
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 
@@ -35,15 +36,19 @@ const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
         | ((size as u32) << IOC_SIZESHIFT)
 }
 
-const fn ior<T>(ty: u8, nr: u8) -> u32 {
+pub(crate) const fn io_none(ty: u8, nr: u8) -> u32 {
+    ioc(IOC_NONE, ty, nr, 0)
+}
+
+pub(crate) const fn ior<T>(ty: u8, nr: u8) -> u32 {
     ioc(IOC_READ, ty, nr, size_of::<T>())
 }
 
-const fn iow<T>(ty: u8, nr: u8) -> u32 {
+pub(crate) const fn iow<T>(ty: u8, nr: u8) -> u32 {
     ioc(IOC_WRITE, ty, nr, size_of::<T>())
 }
 
-const fn iowr<T>(ty: u8, nr: u8) -> u32 {
+pub(crate) const fn iowr<T>(ty: u8, nr: u8) -> u32 {
     ioc(IOC_READ | IOC_WRITE, ty, nr, size_of::<T>())
 }
 

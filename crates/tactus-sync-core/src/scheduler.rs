@@ -42,6 +42,12 @@ impl LinkToMidiScheduler {
         self.last_link_playing = false;
     }
 
+    /// Return whether MIDI transport is currently actively playing (`Start` emitted, not `ArmedForStart`).
+    #[must_use]
+    pub const fn is_transport_playing(&self) -> bool {
+        matches!(self.transport, MidiTransportState::Playing)
+    }
+
     /// Emit `Stop (0xFC)` cleanly if currently playing with `start_stop_sync = true`, then reset.
     pub fn stop_if_playing(&mut self, now_ns: i64, start_stop_sync: bool) -> MidiOutputBatch {
         let mut batch = MidiOutputBatch::new();

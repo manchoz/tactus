@@ -65,6 +65,7 @@ struct PendingPulse {
     channel: Channel,
     start_ns: i64,
     duration_frames: u32,
+    enforce_pre_clock_gap: bool,
 }
 
 impl PendingPulse {
@@ -73,6 +74,7 @@ impl PendingPulse {
         channel: Channel::Left,
         start_ns: 0,
         duration_frames: 0,
+        enforce_pre_clock_gap: false,
     };
 }
 
@@ -95,6 +97,8 @@ pub struct AudioSyncSynth {
     active_left_frames: u32,
     active_right_frames: u32,
     playing: bool,
+    seen_first_event: bool,
+    min_clock_ns: i64,
     tick_counter: u32,
 }
 
@@ -113,6 +117,8 @@ impl AudioSyncSynth {
             active_left_frames: 0,
             active_right_frames: 0,
             playing: false,
+            seen_first_event: false,
+            min_clock_ns: i64::MIN,
             tick_counter: 0,
         }
     }
@@ -123,6 +129,8 @@ impl AudioSyncSynth {
         self.active_left_frames = 0;
         self.active_right_frames = 0;
         self.playing = false;
+        self.seen_first_event = false;
+        self.min_clock_ns = i64::MIN;
         self.tick_counter = 0;
     }
 
@@ -142,6 +150,7 @@ impl AudioSyncSynth {
 
         match ev.kind {
             AudioSyncEventKind::Start => {
+                self.seen_first_event = true;
                 self.playing = true;
                 self.tick_counter = 0;
                 let reset_ns = if lead_ns >= RESET_PRE_CLOCK_NS {
@@ -150,28 +159,34 @@ impl AudioSyncSynth {
                     render_ns
                 };
                 let frames = fixed_pulse_frames(cfg.sample_rate, RESET_PULSE_MS);
-                self.enqueue(Channel::Right, reset_ns, frames);
+                self.enqueue(Channel::Right, reset_ns, frames, true);
             }
             AudioSyncEventKind::Continue => {
+                self.seen_first_event = true;
                 self.playing = true;
             }
             AudioSyncEventKind::Stop => {
+                self.seen_first_event = true;
                 self.playing = false;
                 self.tick_counter = 0;
                 if cfg.reset_on_stop {
                     let frames = fixed_pulse_frames(cfg.sample_rate, RESET_PULSE_MS);
-                    self.enqueue(Channel::Right, render_ns, frames);
+                    self.enqueue(Channel::Right, render_ns, frames, false);
                 }
             }
             AudioSyncEventKind::Clock => {
-                if ev.playing && !self.playing {
-                    self.playing = true;
+                // Only latch mid-session playing state on the very first event after enable/reset.
+                if !self.seen_first_event {
+                    self.seen_first_event = true;
+                    if ev.playing {
+                        self.playing = true;
+                    }
                 }
                 if !ev.start_stop_sync || self.playing {
                     let divisor = ppqn_divisor(cfg.ppqn);
                     if self.tick_counter.is_multiple_of(divisor) {
                         let frames = clock_pulse_frames(cfg, ev.bpm_centi);
-                        self.enqueue(Channel::Left, render_ns, frames);
+                        self.enqueue(Channel::Left, render_ns, frames, false);
                     }
                     self.tick_counter = self.tick_counter.wrapping_add(1);
                 }
@@ -202,13 +217,46 @@ impl AudioSyncSynth {
         let mut trig_count = 0usize;
 
         for slot in &mut self.pending {
-            if !slot.active || slot.start_ns >= buf_end_ns {
+            if !slot.active || slot.channel != Channel::Right || slot.start_ns >= buf_end_ns {
                 continue;
             }
-            let frame_idx = if slot.start_ns <= buf_start_ns {
+            let actual_start_ns = slot.start_ns.max(buf_start_ns);
+            if slot.enforce_pre_clock_gap {
+                self.min_clock_ns = self
+                    .min_clock_ns
+                    .max(actual_start_ns.saturating_add(RESET_PRE_CLOCK_NS));
+            }
+            let frame_idx = if actual_start_ns <= buf_start_ns {
                 0
             } else {
-                let rel_ns = slot.start_ns - buf_start_ns;
+                let rel_ns = actual_start_ns - buf_start_ns;
+                let idx = ((rel_ns * sample_rate) / 1_000_000_000) as usize;
+                idx.min(frames - 1)
+            };
+            if trig_count < MAX_TRIGGERS_PER_PERIOD {
+                triggers[trig_count] = FrameTrigger {
+                    frame_idx,
+                    channel: slot.channel,
+                    duration_frames: slot.duration_frames,
+                };
+                trig_count += 1;
+            }
+            slot.active = false;
+        }
+
+        for slot in &mut self.pending {
+            if !slot.active || slot.channel != Channel::Left {
+                continue;
+            }
+            let effective_ns = slot.start_ns.max(self.min_clock_ns);
+            if effective_ns >= buf_end_ns {
+                slot.start_ns = effective_ns;
+                continue;
+            }
+            let frame_idx = if effective_ns <= buf_start_ns {
+                0
+            } else {
+                let rel_ns = effective_ns - buf_start_ns;
                 let idx = ((rel_ns * sample_rate) / 1_000_000_000) as usize;
                 idx.min(frames - 1)
             };
@@ -261,7 +309,13 @@ impl AudioSyncSynth {
         }
     }
 
-    fn enqueue(&mut self, channel: Channel, start_ns: i64, duration_frames: u32) {
+    fn enqueue(
+        &mut self,
+        channel: Channel,
+        start_ns: i64,
+        duration_frames: u32,
+        enforce_pre_clock_gap: bool,
+    ) {
         if duration_frames == 0 {
             return;
         }
@@ -272,6 +326,7 @@ impl AudioSyncSynth {
                     channel,
                     start_ns,
                     duration_frames,
+                    enforce_pre_clock_gap,
                 };
                 return;
             }
@@ -288,6 +343,7 @@ impl AudioSyncSynth {
             channel,
             start_ns,
             duration_frames,
+            enforce_pre_clock_gap,
         };
     }
 }
@@ -396,20 +452,23 @@ mod tests {
             bipolar: true,
             ..AudioRuntimeConfig::default()
         };
-        // Trigger halfway through a 120-frame (2.5 ms) buffer: 1.25 ms = 60 frames
+        // Trigger at 1.25 ms (= frame 60) inside a 10 ms (480-frame) buffer.
+        // Right Reset fires at frame 60 (2 ms = 96 frames); Left Clock #0 is held until +3 ms (frame 204, 1 ms = 48 frames).
         synth.push_event(mk_ev(AudioSyncEventKind::Start, 1_250_000, true), cfg, 0);
         synth.push_event(mk_ev(AudioSyncEventKind::Clock, 1_250_000, true), cfg, 0);
 
-        let mut buf = [0i16; 120 * 2];
+        let mut buf = [0i16; 480 * 2];
         synth.render_period(0, cfg, &mut buf);
 
-        // Frames 0..60 should be idle (-32767), frames 60..108 should be +32767, frames 108..120 idle
         assert_eq!(buf[0], -32_767);
-        assert_eq!(buf[59 * 2], -32_767);
-        assert_eq!(buf[60 * 2], 32_767);
+        assert_eq!(buf[59 * 2 + 1], -32_767);
         assert_eq!(buf[60 * 2 + 1], 32_767);
-        assert_eq!(buf[107 * 2], 32_767);
-        assert_eq!(buf[108 * 2], -32_767);
+        assert_eq!(buf[155 * 2 + 1], 32_767);
+        assert_eq!(buf[156 * 2 + 1], -32_767);
+        assert_eq!(buf[203 * 2], -32_767);
+        assert_eq!(buf[204 * 2], 32_767);
+        assert_eq!(buf[251 * 2], 32_767);
+        assert_eq!(buf[252 * 2], -32_767);
     }
 
     #[test]
@@ -456,5 +515,51 @@ mod tests {
         assert_eq!(buf[1055 * 2], 0);
         assert_eq!(buf[1056 * 2], 32_767);
         assert_eq!(buf[1056 * 2 + 1], 0);
+    }
+
+    #[test]
+    fn negative_offset_clamping_still_preserves_reset_gap_before_clock_zero() {
+        let mut synth = AudioSyncSynth::new();
+        let cfg = AudioRuntimeConfig {
+            ppqn: 4,
+            pulse_width_ms: 10,
+            offset_ms: -25.0,
+            ..AudioRuntimeConfig::default()
+        };
+        let lead_ns = 22_000_000;
+        synth.push_event(mk_ev(AudioSyncEventKind::Start, 0, true), cfg, lead_ns);
+        synth.push_event(mk_ev(AudioSyncEventKind::Clock, 0, true), cfg, lead_ns);
+
+        // Both Reset (-6 ms) and Clock #0 (-3 ms) are earlier than buf_start_ns = 10 ms.
+        // Right Reset must clamp to frame 0 (0..96) and Left Clock #0 must be pushed to +3 ms (frame 144).
+        let mut buf = [0i16; 480 * 2]; // 10 ms @ 48 kHz
+        synth.render_period(10_000_000, cfg, &mut buf);
+
+        assert_eq!(buf[0], 0);
+        assert_eq!(buf[1], 32_767);
+        assert_eq!(buf[95 * 2 + 1], 32_767);
+        assert_eq!(buf[96 * 2 + 1], 0);
+        assert_eq!(buf[143 * 2], 0);
+        assert_eq!(buf[144 * 2], 32_767);
+        assert_eq!(buf[144 * 2 + 1], 0);
+    }
+
+    #[test]
+    fn preroll_clock_does_not_false_start_after_stop() {
+        let mut synth = AudioSyncSynth::new();
+        let cfg = AudioRuntimeConfig::default();
+
+        // First event is Stop (or Start then Stop); subsequent Clock with playing=false stays silent.
+        synth.push_event(mk_ev(AudioSyncEventKind::Stop, 0, false), cfg, 0);
+        synth.push_event(mk_ev(AudioSyncEventKind::Clock, 10_000_000, false), cfg, 0);
+
+        let mut buf = [0i16; 480 * 2];
+        synth.render_period(0, cfg, &mut buf);
+        assert!(buf.iter().all(|&s| s == 0));
+
+        // Even if a subsequent Clock falsely had playing=true without Start, seen_first_event keeps it stopped.
+        synth.push_event(mk_ev(AudioSyncEventKind::Clock, 20_000_000, true), cfg, 0);
+        synth.render_period(15_000_000, cfg, &mut buf);
+        assert!(buf.iter().all(|&s| s == 0));
     }
 }

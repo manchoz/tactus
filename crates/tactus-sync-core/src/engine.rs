@@ -28,6 +28,7 @@ pub struct SyncEngine {
     scheduler: LinkToMidiScheduler,
     estimator: MidiToLinkEstimator,
     midi_thru_playing: bool,
+    midi_in_playing: bool,
 }
 
 impl SyncEngine {
@@ -51,6 +52,7 @@ impl SyncEngine {
             scheduler: LinkToMidiScheduler::new(),
             estimator: MidiToLinkEstimator::new(),
             midi_thru_playing: false,
+            midi_in_playing: false,
         }
     }
 
@@ -58,6 +60,15 @@ impl SyncEngine {
     #[must_use]
     pub const fn config(&self) -> &SyncConfig {
         &self.config
+    }
+
+    /// Return whether MIDI/CV transport is currently actively playing.
+    #[must_use]
+    pub const fn is_midi_transport_playing(&self) -> bool {
+        match self.config.direction {
+            Direction::LinkToMidi => self.scheduler.is_transport_playing(),
+            Direction::MidiToLink => self.midi_in_playing,
+        }
     }
 
     /// Return the latest strictly `Copy` [`TelemetrySnapshot`].
@@ -96,6 +107,7 @@ impl SyncEngine {
                     }
                     self.estimator.reset();
                     self.midi_thru_playing = false;
+                    self.midi_in_playing = false;
                     self.config.direction = dir;
                 }
             }
@@ -104,6 +116,7 @@ impl SyncEngine {
                     self.config.start_stop_sync = enabled;
                     if !enabled {
                         self.midi_thru_playing = false;
+                        self.midi_in_playing = false;
                     }
                     if self.config.direction == Direction::LinkToMidi {
                         midi_out = self.scheduler.on_start_stop_sync_changed(
@@ -200,9 +213,24 @@ impl SyncEngine {
 
         match event {
             MidiEvent::Clock => self.estimator.on_clock(now_ns, &self.config, link),
-            MidiEvent::Start => self.estimator.on_start(now_ns, &self.config, link),
-            MidiEvent::Continue => self.estimator.on_continue(now_ns, &self.config, link),
-            MidiEvent::Stop => self.estimator.on_stop(now_ns, &self.config, link),
+            MidiEvent::Start => {
+                if self.config.start_stop_sync {
+                    self.midi_in_playing = true;
+                }
+                self.estimator.on_start(now_ns, &self.config, link);
+            }
+            MidiEvent::Continue => {
+                if self.config.start_stop_sync {
+                    self.midi_in_playing = true;
+                }
+                self.estimator.on_continue(now_ns, &self.config, link);
+            }
+            MidiEvent::Stop => {
+                if self.config.start_stop_sync {
+                    self.midi_in_playing = false;
+                }
+                self.estimator.on_stop(now_ns, &self.config, link);
+            }
         }
 
         let mut relay = MidiOutputBatch::new();
@@ -252,6 +280,7 @@ impl SyncEngine {
             Direction::MidiToLink => {
                 if self.estimator.check_timeout(now_ns) {
                     self.midi_thru_playing = false;
+                    self.midi_in_playing = false;
                 }
                 PollResult {
                     midi_out: MidiOutputBatch::new(),

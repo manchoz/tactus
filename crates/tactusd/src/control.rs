@@ -1375,4 +1375,59 @@ mod tests {
 
         rig2.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn audio_sync_commands_validate_bounds_update_state_and_persist() {
+        let mut rig = ControlTestRig::spawn("audio_cmds", TactusConfig::default(), Vec::new());
+        let cfg_path = rig.temp_dir.join("config.toml");
+
+        // Invalid bounds must be ignored without mutating config or state.
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncPpqn(3))
+            .await;
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncOffsetMs(99.0))
+            .await;
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncOffsetMs(f32::NAN))
+            .await;
+        assert_eq!(rig.hub.config.audio_sync.ppqn, 4);
+        assert_eq!(rig.hub.config.audio_sync.offset_ms, 0.0);
+
+        // Valid updates must update runtime config, published AppState, and config.toml.
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncEnabled(true))
+            .await;
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncPpqn(24))
+            .await;
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncBipolar(true))
+            .await;
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncResetOnStop(true))
+            .await;
+        rig.hub
+            .handle_command(EngineCommand::SetAudioSyncOffsetMs(-2.5))
+            .await;
+
+        let state_audio = rig.state_rx.borrow().audio_sync.clone();
+        assert!(state_audio.enabled);
+        assert_eq!(state_audio.ppqn, 24);
+        assert!(state_audio.bipolar);
+        assert!(state_audio.reset_on_stop);
+        assert_eq!(state_audio.offset_ms, -2.5);
+
+        rig.hub.persister.shutdown().await;
+        let (reloaded, existed) =
+            crate::config_store::load_config(&cfg_path).expect("load flushed config.toml");
+        assert!(existed);
+        assert!(reloaded.audio_sync.enabled);
+        assert_eq!(reloaded.audio_sync.ppqn, 24);
+        assert!(reloaded.audio_sync.bipolar);
+        assert!(reloaded.audio_sync.reset_on_stop);
+        assert_eq!(reloaded.audio_sync.offset_ms, -2.5);
+
+        rig.shutdown().await;
+    }
 }
