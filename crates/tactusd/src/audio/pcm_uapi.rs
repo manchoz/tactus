@@ -584,6 +584,8 @@ impl AlsaPcmOut {
             SNDRV_PCM_IOCTL_DELAY,
             (&raw mut delay).cast(),
         )?;
+        // `c_long` is `i64` on 64-bit Linux and `i32` on 32-bit `armhf`.
+        #[allow(clippy::useless_conversion)]
         Ok(i64::from(delay))
     }
 

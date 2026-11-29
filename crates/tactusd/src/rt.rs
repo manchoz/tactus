@@ -719,6 +719,7 @@ fn run_rt_loop_with_timer<D: RtLinkDriver>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_midi_input<S: LinkSession>(
     active_fds: &mut MidiFdSet,
     now_raw_ns: i64,
